@@ -57,6 +57,9 @@ keras/src/ops/numpy_test.py::NumpyOneInputOpsCorrectnessTest::test_argpartition_
 # Metal flushes float32 subnormals to zero, so they tie with zero here.
 keras/src/ops/numpy_test.py::NumpyOneInputOpsDynamicShapeTest::test_argmax_negative_zero
 keras/src/ops/numpy_test.py::NumpyOneInputOpsDynamicShapeTest::test_argmin_negative_zero
+# The test compares the endpoint to numpy's power exactly, and Metal's power
+# rounds 1 ulp differently. Remove once keras compares to the backend's power.
+keras/src/ops/numpy_test.py::NumpyTwoInputOpsCorrectnessTest::test_logspace
 # mlx has no float8 dtypes.
 keras/src/quantizers/float8_scaling_test.py::Float8ScalingTest::test_quantize_and_dequantize
 keras/src/quantizers/strategy_registry_test.py::ProjectionOnlyModeTest::test_model_quantize_skips_listing_lookup_layer
