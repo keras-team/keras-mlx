@@ -1,6 +1,9 @@
 # Tests that are known not to pass with the mlx backend.
 # Each line is one full pytest node id, matched exactly.
+
+# The test sets .numpy on an mx.array, which takes no new attributes.
 keras/src/callbacks/tensorboard_test.py::TestTensorBoardV2::test_tensorboard_non_blocking
+# mlx has no float8 dtypes.
 keras/src/layers/core/dense_test.py::DenseTest::test_float8_reads_its_dtype_policy_map_entry
 keras/src/layers/core/dense_test.py::DenseTest::test_quantize_dtype_argument_float8
 keras/src/layers/core/dense_test.py::DenseTest::test_quantize_float8
@@ -20,13 +23,14 @@ keras/src/layers/core/einsum_dense_test.py::EinsumDenseTest::test_quantize_float
 keras/src/layers/core/einsum_dense_test.py::EinsumDenseTest::test_quantized_forward_matches_dense_float8
 keras/src/layers/layer_test.py::LayerTest::test_quantized_layer_with_remat
 keras/src/layers/layer_test.py::LoraLessQuantizationTest::test_float8_quantize_and_call
-# RandomCrop slices with array bounds, and mlx only takes ints there.
+# RandomCrop uses int32 arrays as slice bounds, and mlx takes Python ints there.
 keras/src/layers/preprocessing/image_preprocessing/random_crop_test.py::RandomCropTest::test_dict_input
 keras/src/layers/preprocessing/image_preprocessing/random_crop_test.py::RandomCropTest::test_random_crop
 # int64 labels are capped to int32, so int64 max is not a distinct label.
 # keras leaves these two cases out for jax and numpy only.
 keras/src/losses/losses_test.py::SparseCategoricalFocalCrossentropyTest::test_class_preserves_labels_with_low_precision_dtype_int64_max
 keras/src/losses/losses_test.py::SparseCategoricalFocalCrossentropyTest::test_out_of_range_ignore_class_int64_max
+# mlx has no float8 dtypes.
 keras/src/models/model_test.py::ModelTest::test_quantize_float8
 keras/src/ops/core_test.py::CoreOpsCorrectnessTest::test_cast_float8_float8_e4m3fn
 keras/src/ops/core_test.py::CoreOpsCorrectnessTest::test_cast_float8_float8_e5m2
@@ -41,20 +45,29 @@ keras/src/ops/image_test.py::ImageOpsCorrectnessTest::test_resize_dtype_lanczos5
 keras/src/ops/image_test.py::ImageOpsCorrectnessTest::test_resize_dtype_lanczos5_true_float64
 keras/src/ops/image_test.py::ImageOpsCorrectnessTest::test_resize_dtype_nearest_false_float64
 keras/src/ops/image_test.py::ImageOpsCorrectnessTest::test_resize_dtype_nearest_true_float64
+# istft matches jax, and keras trims the edges for numpy, jax and torch only.
 keras/src/ops/math_test.py::MathOpsCorrectnessTest::test_istft0
 keras/src/ops/math_test.py::MathOpsCorrectnessTest::test_istft3
 keras/src/ops/math_test.py::MathOpsCorrectnessTest::test_istft4
 keras/src/ops/math_test.py::MathOpsCorrectnessTest::test_istft5
 keras/src/ops/math_test.py::MathOpsCorrectnessTest::test_istft6
+# The test expects numpy's order inside each side, which argpartition leaves
+# open. Only the CPU order differs.
 keras/src/ops/numpy_test.py::NumpyOneInputOpsCorrectnessTest::test_argpartition_backend_specific
+# Metal flushes float32 subnormals to zero, so they tie with zero here.
 keras/src/ops/numpy_test.py::NumpyOneInputOpsDynamicShapeTest::test_argmax_negative_zero
 keras/src/ops/numpy_test.py::NumpyOneInputOpsDynamicShapeTest::test_argmin_negative_zero
+# mlx has no float8 dtypes.
 keras/src/quantizers/float8_scaling_test.py::Float8ScalingTest::test_quantize_and_dequantize
 keras/src/quantizers/strategy_registry_test.py::ProjectionOnlyModeTest::test_model_quantize_skips_listing_lookup_layer
-# keras only allows x64_mode explicit_x64 on jax, numpy and torch.
+# keras does not allow x64_mode explicit_x64 on mlx yet.
 keras/src/testing/op_test_case_test.py::CheckInputDtypesTest::test_capped_op_fails_only_in_explicit_x64
+# train_step and test_step take (state, data) as on jax, and the test only
+# uses that signature for jax.
 keras/src/trainers/trainer_test.py::TestTrainer::test_evaluate_with_custom_test_step_dict
 keras/src/trainers/trainer_test.py::TestTrainer::test_evaluate_with_custom_test_step_flat
 keras/src/trainers/trainer_test.py::TestTrainer::test_fit_with_custom_train_step
+# grain builds batches on a worker thread, and mlx cannot evaluate them on the
+# test's thread.
 keras/src/utils/image_dataset_utils_test.py::ImageDatasetFromDirectoryTest::test_image_dataset_from_directory_shuffle_grain
 keras/src/utils/image_dataset_utils_test.py::ImageDatasetFromDirectoryTest::test_image_dataset_from_directory_shuffle_with_split_grain
