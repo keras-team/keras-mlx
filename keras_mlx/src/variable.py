@@ -5,19 +5,17 @@ from keras.src.backend.common import KerasVariable
 from keras_mlx.src.ops.core import convert_to_numpy
 from keras_mlx.src.ops.core import convert_to_tensor
 
-# mlx raises these for traced or stale inputs before it runs anything.
-_UNEVALUATED_INPUT_ERROR = "[eval] Attempting to eval an array"
-
 
 class Variable(KerasVariable):
     def _initialize(self, value):
-        value = convert_to_tensor(value, dtype=self._dtype)
+        self._value = convert_to_tensor(value, dtype=self._dtype)
+
+    def _initialize_with_initializer(self, initializer):
+        value = convert_to_tensor(
+            initializer(self._shape, dtype=self._dtype), dtype=self._dtype
+        )
         # mx.compile reruns the initializer each call if the value stays lazy.
-        try:
-            mx.eval(value)
-        except (ValueError, RuntimeError) as e:
-            if not str(e).startswith(_UNEVALUATED_INPUT_ERROR):
-                raise
+        mx.eval(value)
         self._value = value
 
     def _direct_assign(self, value):
