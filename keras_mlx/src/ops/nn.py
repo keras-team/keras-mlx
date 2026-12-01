@@ -330,8 +330,7 @@ def _sliding_windows(x, window_shape, window_strides):
     final_strides += strides[1:-1]
     final_strides += strides[-1:]  # should always be [1]
 
-    # mlx as_strided only flattens a strided view, remove once it copies it.
-    return mx.as_strided(mx.contiguous(x), final_shape, final_strides)
+    return mx.as_strided(x, final_shape, final_strides)
 
 
 def _pool(
@@ -876,9 +875,6 @@ def _canonical_axes(x, axis):
 def _normalization_operands(x, weights, axis):
     # The mlx kernels normalize the last axis with 1-D weights, so the axes
     # are moved to the end and flattened. None falls back to the composed op.
-    if x.size == 0:
-        # Metal fast norm vjps break on empty input, remove once mlx fixes it.
-        return None
     size = math.prod(x.shape[a] for a in axis)
     flat_weights = []
     for weight in weights:
