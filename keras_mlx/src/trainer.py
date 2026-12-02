@@ -954,9 +954,8 @@ class Trainer(BaseTrainer):
             self.state_sync()
             self._mlx_state = None
         callbacks.on_predict_end()
-        outputs = tree.map_structure(
-            convert_to_numpy, outputs
-        )  # TODO: This copies but we could avoid it
+        # np.concatenate cannot read bfloat16 mx arrays, so convert first.
+        outputs = tree.map_structure(convert_to_numpy, outputs)
         return tree.map_structure_up_to(batch_outputs, np.concatenate, outputs)
 
     def train_on_batch(
@@ -1093,7 +1092,7 @@ class Trainer(BaseTrainer):
             non_trainable_variables=non_trainable_variables
         )
         self.state_sync()
-        # TODO: This copies but we could avoid it
+        # Copy so the user's numpy array never shares a buffer with mlx.
         batch_outputs = tree.map_structure(convert_to_numpy, batch_outputs)
         return batch_outputs
 

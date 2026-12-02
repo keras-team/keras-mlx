@@ -69,8 +69,9 @@ def _rewrite_nightly_pyproject(build_path, pkg_name):
         raise ValueError(f"Could not rewrite package name for {pkg_name}")
 
     pyproj_str, dep_subs = re.subn(
-        r'^([ \t]+)(["\'])keras\2,([ \t]*(?:#.*)?)$',
-        r"\1\2keras-nightly\2,\3",
+        r'^([ \t]+)(["\'])keras(?![A-Za-z0-9._-])'
+        r"((?:(?!\2).)*)\2,([ \t]*(?:#.*)?)$",
+        r"\1\2keras-nightly\3\2,\4",
         pyproj_str,
         flags=re.MULTILINE,
     )
