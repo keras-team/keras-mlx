@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from unittest import mock
 
 import mlx.core as mx
@@ -67,7 +68,7 @@ class _LastMean(keras.metrics.Metric):
         return keras.ops.convert_to_tensor(self.value)
 
 
-def _model(seed, metrics=("mae",), hidden_layers=1):
+def _model(seed, metrics=("mae",), hidden_layers=1, steps_per_execution=1):
     if seed is not None:
         keras.utils.set_random_seed(seed)
     model = keras.Sequential(
@@ -80,7 +81,12 @@ def _model(seed, metrics=("mae",), hidden_layers=1):
             keras.layers.Dense(1),
         ]
     )
-    model.compile(optimizer="adam", loss="mse", metrics=list(metrics))
+    model.compile(
+        optimizer="adam",
+        loss="mse",
+        metrics=None if metrics is None else list(metrics),
+        steps_per_execution=steps_per_execution,
+    )
     return model
 
 
@@ -126,6 +132,148 @@ def _metrics_worker(rank):
     return {key: np.asarray(value) for key, value in results.items()}
 
 
+class _StopOnProcess1(keras.callbacks.Callback):
+    def __init__(self, rank, batch=None, epoch=None):
+        super().__init__()
+        self.rank = rank
+        self.batch = batch
+        self.epoch = epoch
+        # stop_training as each epoch ends.
+        self.stopping = []
+
+    def on_train_batch_end(self, batch, logs=None):
+        if self.rank == 1 and batch == self.batch:
+            self.model.stop_training = True
+
+    def on_epoch_end(self, epoch, logs=None):
+        self.stopping.append(self.model.stop_training)
+        if self.rank == 1 and epoch == self.epoch:
+            self.model.stop_training = True
+
+    def on_test_batch_end(self, batch, logs=None):
+        if self.rank == 1 and batch == self.batch:
+            self.model.stop_evaluating = True
+
+
+def _batches(x, y):
+    for start in range(0, len(x), PER_PROCESS_BATCH):
+        rows = slice(start, start + PER_PROCESS_BATCH)
+        yield x[rows], y[rows]
+
+
+# Rows per process, steps per execution, steps per epoch and epochs.
+UNEVEN_FITS = {
+    "arrays": ((40, 32), 1, None, 2),
+    "chunked": ((40, 48), 2, None, 2),
+    "py_dataset": ((40, 32), 1, None, 2),
+    "steps_per_epoch": ((16, 24), 1, 4, 2),
+    "generator": ((16, 24), 1, 4, 1),
+}
+
+
+# Steps per execution of each evaluate.
+UNEVEN_EVALUATES = {"one_step": 1, "chunked": 3, "stopped": 1}
+
+
+def _more_batches_warnings(caught):
+    return sum("more batches" in str(w.message) for w in caught)
+
+
+def _stop_worker(kind, rank):
+    x, y = _data()
+    results = {}
+    if kind == "stop":
+        # 8 batches per epoch, the last one is batch 7.
+        for name, callback in [
+            ("batch", _StopOnProcess1(rank, batch=1)),
+            ("last_batch", _StopOnProcess1(rank, batch=7)),
+            ("epoch", _StopOnProcess1(rank, epoch=1)),
+        ]:
+            model = _model(seed=0)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                history = model.fit(
+                    x,
+                    y,
+                    batch_size=PER_PROCESS_BATCH,
+                    epochs=4,
+                    callbacks=[callback],
+                    verbose=0,
+                )
+            results[f"{name}_epochs"] = len(history.history["loss"])
+            results[f"{name}_steps"] = int(model.optimizer.iterations.numpy())
+            results[f"{name}_stopping"] = callback.stopping
+            results[f"{name}_weights"] = _flat_weights(model)
+            results[f"{name}_warnings"] = _more_batches_warnings(caught)
+        return results
+    if kind == "built_on_one_process":
+        model = _model(seed=0, metrics=None)
+        if rank == 0:
+            # Without metrics, this builds all that fit would, on one process.
+            model.compute_loss(x[:8], y[:8], model(x[:8]))
+        model.fit(x, y, batch_size=PER_PROCESS_BATCH, verbose=0)
+        model.evaluate(x, y, batch_size=PER_PROCESS_BATCH, verbose=0)
+        return {"weights": _flat_weights(model)}
+    if kind == "uneven_evaluate":
+        # 5 batches on process 0 and 3 on process 1.
+        rows = slice(0, 40) if rank == 0 else slice(40, 64)
+        for name, per_execution in UNEVEN_EVALUATES.items():
+            batches = []
+            callbacks = [
+                keras.callbacks.LambdaCallback(
+                    on_test_batch_end=lambda batch, logs: batches.append(batch)
+                )
+            ]
+            if name == "stopped":
+                callbacks.append(_StopOnProcess1(rank, batch=0))
+            model = _model(seed=0, steps_per_execution=per_execution)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                results[name] = model.evaluate(
+                    x[rows],
+                    y[rows],
+                    batch_size=PER_PROCESS_BATCH,
+                    callbacks=callbacks,
+                    verbose=0,
+                )
+            results[f"{name}_batches"] = batches
+            results[f"{name}_stop_evaluating"] = model.stop_evaluating
+            results[f"{name}_warnings"] = _more_batches_warnings(caught)
+        return results
+    for name, (sizes, per_execution, steps, epochs) in UNEVEN_FITS.items():
+        rows = slice(0, sizes[rank])
+        model = _model(seed=0, steps_per_execution=per_execution)
+        if name == "py_dataset":
+            data = {"x": _Batches(x[rows], y[rows])}
+        elif name == "generator":
+            data = {"x": _batches(x[rows], y[rows])}
+        else:
+            data = {"x": x[rows], "y": y[rows], "batch_size": PER_PROCESS_BATCH}
+        batches = []
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            history = model.fit(
+                **data,
+                steps_per_epoch=steps,
+                epochs=epochs,
+                validation_data=(x[rows], y[rows]),
+                callbacks=[
+                    keras.callbacks.LambdaCallback(
+                        on_train_batch_end=lambda batch, logs: batches.append(
+                            batch
+                        )
+                    )
+                ],
+                verbose=0,
+            )
+        results[f"{name}_steps"] = int(model.optimizer.iterations.numpy())
+        results[f"{name}_batches"] = batches
+        results[f"{name}_val_loss"] = history.history["val_loss"]
+        results[f"{name}_weights"] = _flat_weights(model)
+        results[f"{name}_warnings"] = _more_batches_warnings(caught)
+    return results
+
+
 def _worker(out_dir, kind):
     keras.distribution.initialize()
     keras.distribution.set_distribution(
@@ -134,6 +282,16 @@ def _worker(out_dir, kind):
         )
     )
     rank = backend_dlib.process_id()
+    if kind in (
+        "stop",
+        "uneven_fit",
+        "uneven_evaluate",
+        "built_on_one_process",
+    ):
+        np.savez(
+            os.path.join(out_dir, f"{rank}.npz"), **_stop_worker(kind, rank)
+        )
+        return
     if kind == "metrics":
         np.savez(os.path.join(out_dir, f"{rank}.npz"), **_metrics_worker(rank))
         return
@@ -421,6 +579,70 @@ class DataParallelTest(testing.TestCase):
                 )
                 # The OR of one True and one False.
                 self.assertEqual(result[f"{source}_bool_mean"], 1)
+
+    def test_stop_on_one_process(self):
+        results = self._run_workers("stop")
+        for result in results:
+            self.assertEqual(result["batch_epochs"], 1)
+            self.assertEqual(result["batch_steps"], 2)
+            self.assertEqual(result["last_batch_epochs"], 1)
+            self.assertEqual(result["last_batch_steps"], 8)
+            self.assertEqual(result["epoch_epochs"], 2)
+            self.assertEqual(result["epoch_steps"], 16)
+            # Every process sees the stop by the end of the epoch.
+            self.assertAllEqual(result["batch_stopping"], [True])
+            self.assertAllEqual(result["last_batch_stopping"], [True])
+            self.assertAllEqual(result["epoch_stopping"], [False, False])
+            for name in ("batch", "last_batch", "epoch"):
+                self.assertEqual(result[f"{name}_warnings"], 0)
+        for name in ("batch", "last_batch", "epoch"):
+            self.assertAllEqual(
+                results[0][f"{name}_weights"], results[1][f"{name}_weights"]
+            )
+
+    def test_uneven_fit(self):
+        results = self._run_workers("uneven_fit")
+        for name, (sizes, _, _, epochs) in UNEVEN_FITS.items():
+            # Both run the smaller batch count each epoch.
+            for result in results:
+                self.assertEqual(
+                    result[f"{name}_steps"],
+                    epochs * min(sizes) // PER_PROCESS_BATCH,
+                )
+            for key in ("batches", "val_loss", "weights"):
+                self.assertAllClose(
+                    results[0][f"{name}_{key}"], results[1][f"{name}_{key}"]
+                )
+            # Only the process with the extra batches warns.
+            longer = int(sizes[1] > sizes[0])
+            self.assertGreater(results[longer][f"{name}_warnings"], 0)
+            self.assertEqual(results[1 - longer][f"{name}_warnings"], 0)
+
+    def test_built_on_one_process(self):
+        results = self._run_workers("built_on_one_process")
+        self.assertAllEqual(results[0]["weights"], results[1]["weights"])
+
+    def test_uneven_evaluate(self):
+        results = self._run_workers("uneven_evaluate")
+        x, y = _data()
+        # Both run 3 batches, so process 0 leaves out its last 2.
+        kept = np.r_[0:24, 40:64]
+        expected = _model(seed=0).evaluate(
+            x[kept], y[kept], batch_size=PER_PROCESS_BATCH, verbose=0
+        )
+        for rank, result in enumerate(results):
+            self.assertAllClose(result["one_step"], expected)
+            self.assertAllClose(result["chunked"], expected)
+            self.assertAllEqual(result["one_step_batches"], [0, 1, 2])
+            self.assertAllEqual(result["chunked_batches"], [2])
+            for name in ("one_step", "chunked"):
+                self.assertEqual(result[f"{name}_warnings"] > 0, rank == 0)
+                self.assertFalse(result[f"{name}_stop_evaluating"])
+            # Process 1 stops after its first batch, and process 0 with it.
+            self.assertAllEqual(result["stopped_batches"], [0])
+            self.assertTrue(result["stopped_stop_evaluating"])
+            self.assertEqual(result["stopped_warnings"], 0)
+        self.assertAllClose(results[0]["stopped"], results[1]["stopped"])
 
     def test_matches_single_process(self):
         results = self._run_workers("manual")
