@@ -42,6 +42,18 @@ def _replica_group():
     return mx.distributed.init()
 
 
+def _combine(value, aggregation, group):
+    """Return a metric variable's value combined over the processes."""
+    if aggregation == "only_first_replica":
+        return distribution_lib.broadcast(value, group)
+    # Most metric state is a sum over samples. "none" is summed too.
+    total = distribution_lib.all_sum(value, group)
+    if aggregation == "mean":
+        total = total / group.size()
+    # The cast makes a bool the OR of the processes.
+    return total.astype(value.dtype)
+
+
 # Arrays layers picked up in a trace, global since layers can be shared.
 # Weak values drop dead arrays, so no id is reused.
 _TRACE_ARRAYS = weakref.WeakValueDictionary()
@@ -406,9 +418,8 @@ class Trainer(BaseTrainer):
         group = _replica_group()
         if group is None:
             return super().get_metrics_result()
-        # Metric state is a sum over samples, so add up every replica's.
         values = [
-            mx.distributed.all_sum(v.value, group=group)
+            _combine(v.value, v.aggregation, group)
             for v in self.metrics_variables
         ]
         with StatelessScope(
@@ -424,10 +435,7 @@ class Trainer(BaseTrainer):
         self._weights_broadcast = True
         variables = self.trainable_variables + self.non_trainable_variables
         for v in variables:
-            # Sum bools as integers.
-            value = v.value.astype(mx.int32) if v.dtype == "bool" else v.value
-            value = distribution_lib.broadcast(value, group)
-            v.assign(value.astype(v.value.dtype))
+            v.assign(distribution_lib.broadcast(v.value, group))
         # Run the collectives now, while every process is here.
         mx.eval([v.value for v in variables])
 

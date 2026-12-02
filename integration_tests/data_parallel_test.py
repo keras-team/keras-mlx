@@ -46,17 +46,41 @@ class _Batches(keras.utils.PyDataset):
         return self.x[rows], self.y[rows]
 
 
-def _model(seed):
+class _LastMean(keras.metrics.Metric):
+    """The mean label of the last batch, a state that isn't a sum."""
+
+    def __init__(self, aggregation, threshold=None):
+        dtype = "float32" if threshold is None else "bool"
+        super().__init__(name=f"{dtype}_{aggregation}", dtype=dtype)
+        self.threshold = threshold
+        self.value = self.add_variable(
+            (), "zeros", dtype=dtype, aggregation=aggregation
+        )
+
+    def update_state(self, y_true, y_pred, sample_weight=None):
+        mean = keras.ops.mean(y_true)
+        if self.threshold is not None:
+            mean = mean > self.threshold
+        self.value.assign(keras.ops.cast(mean, self.dtype))
+
+    def result(self):
+        return keras.ops.convert_to_tensor(self.value)
+
+
+def _model(seed, metrics=("mae",), hidden_layers=1):
     if seed is not None:
         keras.utils.set_random_seed(seed)
     model = keras.Sequential(
         [
             keras.Input((4,)),
-            keras.layers.Dense(8, activation="relu"),
+            *(
+                keras.layers.Dense(8, activation="relu")
+                for _ in range(hidden_layers)
+            ),
             keras.layers.Dense(1),
         ]
     )
-    model.compile(optimizer="adam", loss="mse", metrics=["mae"])
+    model.compile(optimizer="adam", loss="mse", metrics=list(metrics))
     return model
 
 
@@ -64,12 +88,55 @@ def _flat_weights(model):
     return np.concatenate([w.ravel() for w in model.get_weights()])
 
 
+def _last_means():
+    _, y = _data()
+    return [y[24:32].mean(), y[56:64].mean()]
+
+
+def _metrics_worker(rank):
+    x, y = _data()
+    # Process 0 takes the first half, process 1 the second.
+    x, y = x[rank * 32 : (rank + 1) * 32], y[rank * 32 : (rank + 1) * 32]
+    model = _model(
+        seed=0,
+        metrics=[
+            _LastMean("mean"),
+            _LastMean("only_first_replica"),
+            # True on the process whose last batch has the larger mean.
+            _LastMean("mean", threshold=np.mean(_last_means())),
+        ],
+        # Deep enough for a graph that differs between processes to
+        # reorder the collectives.
+        hidden_layers=6,
+    )
+    batch_logs = {}
+    callback = keras.callbacks.LambdaCallback(
+        on_train_batch_end=lambda batch, logs: batch_logs.update(trained=logs),
+        on_test_batch_end=lambda batch, logs: batch_logs.update(tested=logs),
+    )
+    kwargs = dict(batch_size=PER_PROCESS_BATCH, callbacks=[callback], verbose=0)
+    model.fit(x, y, shuffle=False, **kwargs)
+    logs = model.evaluate(x, y, return_dict=True, **kwargs)
+    results = {f"evaluated_{key}": value for key, value in logs.items()}
+    for key, value in model.get_metrics_result().items():
+        results[f"metrics_result_{key}"] = value
+    for source, logs in batch_logs.items():
+        for key, value in logs.items():
+            results[f"{source}_{key}"] = value
+    return {key: np.asarray(value) for key, value in results.items()}
+
+
 def _worker(out_dir, kind):
     keras.distribution.initialize()
     keras.distribution.set_distribution(
-        keras.distribution.DataParallel(auto_shard_dataset=kind != "manual")
+        keras.distribution.DataParallel(
+            auto_shard_dataset=kind in ("py_dataset", "tf_data")
+        )
     )
     rank = backend_dlib.process_id()
+    if kind == "metrics":
+        np.savez(os.path.join(out_dir, f"{rank}.npz"), **_metrics_worker(rank))
+        return
     x, y = _data()
     if kind != "manual":
         if kind == "py_dataset":
@@ -278,6 +345,21 @@ class DataParallelTest(testing.TestCase):
 
     def test_auto_shard_tf_data(self):
         self._check_auto_shard("tf_data")
+
+    def test_metric_aggregation(self):
+        results = self._run_workers("metrics")
+        last = _last_means()
+        for result in results:
+            sources = ("trained", "tested", "evaluated", "metrics_result")
+            for source in sources:
+                self.assertAllClose(
+                    result[f"{source}_float32_mean"], np.mean(last)
+                )
+                self.assertAllClose(
+                    result[f"{source}_float32_only_first_replica"], last[0]
+                )
+                # The OR of one True and one False.
+                self.assertEqual(result[f"{source}_bool_mean"], 1)
 
     def test_matches_single_process(self):
         results = self._run_workers("manual")
