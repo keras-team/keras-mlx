@@ -1,3 +1,4 @@
+import mlx.core as mx
 import numpy as np
 
 from keras.src.backend.common import KerasVariable
@@ -8,6 +9,13 @@ from keras_mlx.src.ops.core import convert_to_tensor
 class Variable(KerasVariable):
     def _initialize(self, value):
         self._value = convert_to_tensor(value, dtype=self._dtype)
+
+    def _initialize_with_initializer(self, initializer):
+        value = convert_to_tensor(initializer(self._shape, dtype=self._dtype))
+        value = convert_to_tensor(value, dtype=self._dtype)
+        # mx.compile reruns the initializer each call if the value stays lazy.
+        mx.eval(value)
+        self._value = value
 
     def _direct_assign(self, value):
         self._value = value
