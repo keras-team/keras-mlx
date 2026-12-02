@@ -90,6 +90,7 @@ class Trainer(BaseTrainer):
         self.test_function = None
         self.predict_function = None
         self._state_synced = True
+        self._weights_broadcast = False
 
     def state_sync(self):
         if not getattr(self, "_mlx_state", None) or self._state_synced:
@@ -416,10 +417,11 @@ class Trainer(BaseTrainer):
             return super().get_metrics_result()
 
     def _broadcast_weights(self):
-        # Start every replica from the weights of process 0.
+        # Start every replica from the weights of process 0, once per model.
         group = _replica_group()
-        if group is None:
+        if group is None or self._weights_broadcast:
             return
+        self._weights_broadcast = True
         variables = self.trainable_variables + self.non_trainable_variables
         for v in variables:
             # Sum bools as integers.
@@ -558,7 +560,7 @@ class Trainer(BaseTrainer):
     def make_predict_function(self, force=False):
         if self.predict_function is not None and not force:
             return
-
+        self._broadcast_weights()
         predict_step = self._compile_step(self.predict_step)
 
         step_function = self._make_function(

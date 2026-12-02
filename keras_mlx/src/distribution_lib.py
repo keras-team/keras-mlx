@@ -135,3 +135,13 @@ def distribute_tensor(tensor, layout):
             f"`keras.distribution.DataParallel`. Received: layout={layout}"
         )
     return tensor
+
+
+def _to_backend_mesh(device_mesh):
+    """Return `device_mesh` unchanged since MLX has no mesh object."""
+    return device_mesh
+
+
+def _to_backend_layout(tensor_layout):
+    """Return `tensor_layout` unchanged since MLX has no layout object."""
+    return tensor_layout
