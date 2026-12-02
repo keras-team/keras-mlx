@@ -116,6 +116,11 @@ def all_sum(x, group):
     return mx.distributed.all_sum(x, group=group)
 
 
+def all_min(x, group):
+    """Return the elementwise min of `x` over `group`."""
+    return mx.distributed.all_min(x, group=group)
+
+
 def broadcast(x, group):
     """Return process 0's value of `x` on every process of `group`."""
     # MLX has no broadcast, so sum process 0's value with zeros.
