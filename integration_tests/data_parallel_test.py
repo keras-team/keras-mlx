@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from unittest import mock
 
 import mlx.core as mx
@@ -22,6 +23,7 @@ from keras_mlx.src import trainer
 
 NUM_PROCESSES = 2
 PER_PROCESS_BATCH = 8
+GLOBAL_BATCH = PER_PROCESS_BATCH * NUM_PROCESSES
 
 
 def _data():
@@ -29,6 +31,19 @@ def _data():
     x = rng.standard_normal((64, 4)).astype("float32")
     y = (x @ rng.standard_normal((4, 1))).astype("float32")
     return x, y
+
+
+class _Batches(keras.utils.PyDataset):
+    def __init__(self, x, y):
+        super().__init__()
+        self.x, self.y = x, y
+
+    def __len__(self):
+        return len(self.x) // PER_PROCESS_BATCH
+
+    def __getitem__(self, index):
+        rows = slice(index * PER_PROCESS_BATCH, (index + 1) * PER_PROCESS_BATCH)
+        return self.x[rows], self.y[rows]
 
 
 def _model(seed):
@@ -49,17 +64,31 @@ def _flat_weights(model):
     return np.concatenate([w.ravel() for w in model.get_weights()])
 
 
-def _worker(out_dir):
+def _worker(out_dir, kind):
     keras.distribution.initialize()
     keras.distribution.set_distribution(
-        keras.distribution.DataParallel(auto_shard_dataset=False)
+        keras.distribution.DataParallel(auto_shard_dataset=kind != "manual")
     )
     rank = backend_dlib.process_id()
-    # Each process takes its slice of every global batch.
     x, y = _data()
-    global_batch = PER_PROCESS_BATCH * NUM_PROCESSES
+    if kind != "manual":
+        if kind == "py_dataset":
+            dataset = _Batches(x, y)
+        else:
+            import tensorflow as tf
+
+            dataset = tf.data.Dataset.from_tensor_slices((x, y)).batch(
+                GLOBAL_BATCH
+            )
+        model = _model(seed=0)
+        model.fit(dataset, epochs=2, shuffle=False, verbose=0)
+        np.savez(
+            os.path.join(out_dir, f"{rank}.npz"), weights=_flat_weights(model)
+        )
+        return
+    # Each process takes its slice of every global batch.
     idx = (
-        np.arange(0, len(x), global_batch)[:, None]
+        np.arange(0, len(x), GLOBAL_BATCH)[:, None]
         + rank * PER_PROCESS_BATCH
         + np.arange(PER_PROCESS_BATCH)
     ).ravel()
@@ -176,7 +205,7 @@ class DataParallelTest(testing.TestCase):
         # The gradients, then the moving mean and variance.
         self.assertEqual(averaged[:2], [4, 2])
 
-    def test_matches_single_process(self):
+    def _run_workers(self, *args):
         addresses = ",".join(
             f"127.0.0.1:{port}" for port in _free_ports(NUM_PROCESSES)
         )
@@ -194,32 +223,64 @@ class DataParallelTest(testing.TestCase):
                         PYTHONPATH=os.pathsep.join(sys.path),
                     )
                     env.pop("MLX_HOSTFILE", None)
+                    env.pop("MLX_RANK", None)
                     # A file, not a pipe, so a full pipe can't block the ring.
                     logs.append(
                         open(os.path.join(out_dir, f"{rank}.log"), "w+")
                     )
                     workers.append(
                         subprocess.Popen(
-                            [sys.executable, __file__, out_dir],
+                            [sys.executable, __file__, out_dir, *args],
                             env=env,
                             stdout=logs[-1],
                             stderr=subprocess.STDOUT,
                         )
                     )
-                for worker, log in zip(workers, logs):
-                    worker.wait(timeout=300)
-                    log.seek(0)
-                    self.assertEqual(worker.returncode, 0, log.read())
+                # A dead worker leaves the others on the ring, so poll them all.
+                deadline = time.monotonic() + 300
+                running = list(zip(workers, logs))
+                while running:
+                    for worker, log in list(running):
+                        if worker.poll() is None:
+                            continue
+                        running.remove((worker, log))
+                        log.seek(0)
+                        self.assertEqual(worker.returncode, 0, log.read())
+                    if running and time.monotonic() > deadline:
+                        self.fail("The workers did not finish in time.")
+                    time.sleep(0.05)
             finally:
                 # A worker left alone waits on the ring until it times out.
                 for worker in workers:
                     worker.kill()
+                    worker.wait()
                 for log in logs:
                     log.close()
-            results = [
-                np.load(os.path.join(out_dir, f"{rank}.npz"))
-                for rank in range(NUM_PROCESSES)
-            ]
+            results = []
+            for rank in range(NUM_PROCESSES):
+                with np.load(os.path.join(out_dir, f"{rank}.npz")) as result:
+                    results.append(dict(result))
+        return results
+
+    def _check_auto_shard(self, kind):
+        results = self._run_workers(kind)
+        x, y = _data()
+        model = _model(seed=0)
+        model.fit(
+            x, y, batch_size=GLOBAL_BATCH, epochs=2, shuffle=False, verbose=0
+        )
+        for result in results:
+            self.assertTrue(np.isfinite(result["weights"]).all())
+            self.assertAllClose(result["weights"], _flat_weights(model))
+
+    def test_auto_shard_py_dataset(self):
+        self._check_auto_shard("py_dataset")
+
+    def test_auto_shard_tf_data(self):
+        self._check_auto_shard("tf_data")
+
+    def test_matches_single_process(self):
+        results = self._run_workers("manual")
 
         x, y = _data()
         model = _model(seed=0)
@@ -227,7 +288,7 @@ class DataParallelTest(testing.TestCase):
         history = model.fit(
             x,
             y,
-            batch_size=PER_PROCESS_BATCH * NUM_PROCESSES,
+            batch_size=GLOBAL_BATCH,
             epochs=2,
             shuffle=False,
             verbose=0,
@@ -246,4 +307,4 @@ class DataParallelTest(testing.TestCase):
 
 
 if __name__ == "__main__":
-    _worker(sys.argv[1])
+    _worker(*sys.argv[1:])
