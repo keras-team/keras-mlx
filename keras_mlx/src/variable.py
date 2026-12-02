@@ -2,22 +2,33 @@ import mlx.core as mx
 import numpy as np
 
 from keras.src.backend.common import KerasVariable
+from keras.src.backend.common import global_state
+from keras_mlx.src import distribution_lib
 from keras_mlx.src.ops.core import convert_to_numpy
 from keras_mlx.src.ops.core import convert_to_tensor
 
 
 class Variable(KerasVariable):
+    def _initialize_layout(self):
+        # keras.distribution imports the backend, so read the global state.
+        distribution = global_state.get_global_attribute("distribution")
+        if self._layout is None and distribution is not None:
+            self._layout = distribution.get_variable_layout(self)
+
     def _initialize(self, value):
-        self._value = convert_to_tensor(value, dtype=self._dtype)
+        # `get_variable_layout` reads the shape, so set it first.
+        self._shape = self._validate_shape(value.shape)
+        self._initialize_layout()
+        self._direct_assign(convert_to_tensor(value, dtype=self._dtype))
 
     def _initialize_with_initializer(self, initializer):
-        value = convert_to_tensor(initializer(self._shape, dtype=self._dtype))
-        value = convert_to_tensor(value, dtype=self._dtype)
+        super()._initialize_with_initializer(initializer)
         # mx.compile reruns the initializer each call if the value stays lazy.
-        mx.eval(value)
-        self._value = value
+        mx.eval(self._value)
 
     def _direct_assign(self, value):
+        if self._layout is not None:
+            value = distribution_lib.distribute_tensor(value, self._layout)
         self._value = value
 
     def _convert_to_tensor(self, value, dtype=None):
