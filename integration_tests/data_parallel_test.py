@@ -77,10 +77,18 @@ def _worker(out_dir):
         shuffle=False,
         verbose=0,
     )
+    if rank == 0:
+        # The weights are synced by then, so one process can predict alone.
+        model.predict(x[:PER_PROCESS_BATCH], verbose=0)
+    # A model of its own, so predict() has to do the sync.
+    predicted = _model(seed=rank).predict(
+        x[:PER_PROCESS_BATCH], batch_size=PER_PROCESS_BATCH, verbose=0
+    )
     np.savez(
         os.path.join(out_dir, f"{rank}.npz"),
         synced=synced,
         evaluated=evaluated,
+        predicted=predicted,
         weights=_flat_weights(model),
         loss=history.history["loss"],
         mae=history.history["mae"],
@@ -118,6 +126,14 @@ class DataParallelTest(testing.TestCase):
         with self.assertRaises(NotImplementedError):
             backend_dlib.distribute_tensor(x, sharded)
 
+    def test_backend_mesh_and_layout(self):
+        mesh = keras.distribution.DeviceMesh(
+            (1,), ["model"], keras.distribution.list_devices()
+        )
+        self.assertIs(mesh.backend_mesh, mesh)
+        layout = keras.distribution.TensorLayout([None, None], mesh)
+        self.assertIs(layout.backend_layout, layout)
+
     def test_model_parallel_raises(self):
         mesh = keras.distribution.DeviceMesh(
             (1,), ["model"], keras.distribution.list_devices()
@@ -127,8 +143,13 @@ class DataParallelTest(testing.TestCase):
             keras.distribution.ModelParallel(layout_map=layout_map)
         )
         x, y = _data()
+        model = _model(seed=0)
         with self.assertRaises(NotImplementedError):
-            _model(seed=0).fit(x, y, verbose=0)
+            model.fit(x, y, verbose=0)
+        with self.assertRaises(NotImplementedError):
+            model.predict(x, verbose=0)
+        with self.assertRaises(NotImplementedError):
+            model.predict_on_batch(x)
 
     def test_frozen_weights_are_not_averaged(self):
         model = keras.Sequential(
@@ -202,6 +223,7 @@ class DataParallelTest(testing.TestCase):
 
         x, y = _data()
         model = _model(seed=0)
+        predicted = model.predict(x[:PER_PROCESS_BATCH], verbose=0)
         history = model.fit(
             x,
             y,
@@ -213,6 +235,9 @@ class DataParallelTest(testing.TestCase):
         self.assertAllEqual(results[0]["synced"], results[1]["synced"])
         # evaluate() starts the replicas from process 0's weights.
         self.assertAllEqual(results[0]["evaluated"], results[1]["evaluated"])
+        # predict() starts the replicas from process 0's weights too.
+        for result in results:
+            self.assertAllClose(result["predicted"], predicted)
         for result in results:
             self.assertAllClose(result["weights"], _flat_weights(model))
             self.assertAllClose(result["loss"], history.history["loss"])
