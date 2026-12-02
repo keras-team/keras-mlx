@@ -108,11 +108,20 @@ def initialize_rng():
     rng_utils.set_random_seed(broadcast(seed, group).item())
 
 
+def all_sum(x, group):
+    """Return the sum of `x` over `group`, as int32 for bools."""
+    # Not every MLX distributed backend can sum bools.
+    if x.dtype == mx.bool_:
+        x = x.astype(mx.int32)
+    return mx.distributed.all_sum(x, group=group)
+
+
 def broadcast(x, group):
     """Return process 0's value of `x` on every process of `group`."""
     # MLX has no broadcast, so sum process 0's value with zeros.
-    x = x if group.rank() == 0 else mx.zeros_like(x)
-    return mx.distributed.all_sum(x, group=group)
+    # The same graph on every process keeps the collectives in order.
+    value = mx.where(group.rank() == 0, x, mx.zeros_like(x))
+    return all_sum(value, group).astype(x.dtype)
 
 
 def num_processes():
