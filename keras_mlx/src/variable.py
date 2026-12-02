@@ -11,9 +11,8 @@ class Variable(KerasVariable):
         self._value = convert_to_tensor(value, dtype=self._dtype)
 
     def _initialize_with_initializer(self, initializer):
-        value = convert_to_tensor(
-            initializer(self._shape, dtype=self._dtype), dtype=self._dtype
-        )
+        value = convert_to_tensor(initializer(self._shape, dtype=self._dtype))
+        value = convert_to_tensor(value, dtype=self._dtype)
         # mx.compile reruns the initializer each call if the value stays lazy.
         mx.eval(value)
         self._value = value
