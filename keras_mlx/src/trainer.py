@@ -37,6 +37,12 @@ def _replica_group():
             "The MLX backend only supports `keras.distribution.DataParallel`. "
             f"Received: distribution={dist}"
         )
+    if dist.num_model_replicas != dist.num_processes:
+        raise ValueError(
+            "The device mesh must have one device per process. "
+            f"Received: {dist.num_model_replicas} devices "
+            f"and {dist.num_processes} processes"
+        )
     if dist.num_processes == 1:
         return None
     return mx.distributed.init()

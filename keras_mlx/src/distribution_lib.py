@@ -131,8 +131,8 @@ def distribute_tensor(tensor, layout):
         return tensor
     if any(axis is not None for axis in layout.axes):
         raise NotImplementedError(
-            "The MLX backend only supports replicated layouts, use "
-            f"`keras.distribution.DataParallel`. Received: layout={layout}"
+            "The MLX backend only supports replicated layouts, every axis "
+            f"must be `None`. Received: layout={layout}"
         )
     return tensor
 

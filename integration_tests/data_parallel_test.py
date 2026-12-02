@@ -205,6 +205,67 @@ class DataParallelTest(testing.TestCase):
         # The gradients, then the moving mean and variance.
         self.assertEqual(averaged[:2], [4, 2])
 
+    def test_sharded_layout_raises(self):
+        mesh = keras.distribution.DeviceMesh(
+            (1,), ["batch"], keras.distribution.list_devices()
+        )
+        layout = keras.distribution.TensorLayout(["batch", None], mesh)
+        with self.assertRaisesRegex(NotImplementedError, "every axis"):
+            keras.Variable(np.ones((2, 3)), layout=layout)
+        with self.assertRaisesRegex(NotImplementedError, "every axis"):
+            keras.layers.Layer().add_weight(
+                shape=(2, 3), initializer="ones", layout=layout
+            )
+
+    def test_sharded_layout_raises_before_initializer_eval(self):
+        mesh = keras.distribution.DeviceMesh(
+            (1,), ["batch"], keras.distribution.list_devices()
+        )
+        layout = keras.distribution.TensorLayout(["batch"], mesh)
+        with mock.patch("mlx.core.eval") as evaluate:
+            with self.assertRaises(NotImplementedError):
+                keras.Variable(initializer="ones", shape=(2,), layout=layout)
+        evaluate.assert_not_called()
+
+    def test_layout_from_distribution(self):
+        keras.distribution.set_distribution(keras.distribution.DataParallel())
+        layer = keras.layers.Dense(3)
+        layer.build((None, 2))
+        self.assertEqual(layer.kernel._layout.axes, (None, None))
+
+    def test_sharded_rule_from_distribution_raises(self):
+        mesh = keras.distribution.DeviceMesh(
+            (1,), ["batch"], keras.distribution.list_devices()
+        )
+        layout_map = keras.distribution.LayoutMap(mesh)
+        layout_map["dense/kernel"] = ("batch", None)
+        keras.distribution.set_distribution(
+            keras.distribution.ModelParallel(layout_map=layout_map)
+        )
+        with self.assertRaises(NotImplementedError):
+            keras.layers.Dense(3).build((None, 2))
+
+    def test_mesh_size_must_match_processes(self):
+        device = keras.distribution.list_devices()[:1]
+        mesh = keras.distribution.DeviceMesh((2,), ["batch"], device * 2)
+        keras.distribution.set_distribution(
+            keras.distribution.DataParallel(device_mesh=mesh)
+        )
+        with self.assertRaisesRegex(ValueError, "one device per process"):
+            trainer._replica_group()
+        mesh = keras.distribution.DeviceMesh((1,), ["batch"], device)
+        keras.distribution.set_distribution(
+            keras.distribution.DataParallel(device_mesh=mesh)
+        )
+        with mock.patch.object(
+            keras.distribution.DataParallel,
+            "num_processes",
+            new_callable=mock.PropertyMock,
+            return_value=2,
+        ):
+            with self.assertRaisesRegex(ValueError, "one device per process"):
+                trainer._replica_group()
+
     def _run_workers(self, *args):
         addresses = ",".join(
             f"127.0.0.1:{port}" for port in _free_ports(NUM_PROCESSES)
