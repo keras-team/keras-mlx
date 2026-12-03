@@ -37,9 +37,27 @@ def _replica_group():
             "The MLX backend only supports `keras.distribution.DataParallel`. "
             f"Received: distribution={dist}"
         )
+    if dist.num_model_replicas != dist.num_processes:
+        raise ValueError(
+            "The device mesh must have one device per process. "
+            f"Received: {dist.num_model_replicas} devices "
+            f"and {dist.num_processes} processes"
+        )
     if dist.num_processes == 1:
         return None
     return mx.distributed.init()
+
+
+def _combine(value, aggregation, group):
+    """Return a metric variable's value combined over the processes."""
+    if aggregation == "only_first_replica":
+        return distribution_lib.broadcast(value, group)
+    # Most metric state is a sum over samples. "none" is summed too.
+    total = distribution_lib.all_sum(value, group)
+    if aggregation == "mean":
+        total = total / group.size()
+    # The cast makes a bool the OR of the processes.
+    return total.astype(value.dtype)
 
 
 # Arrays layers picked up in a trace, global since layers can be shared.
@@ -406,9 +424,8 @@ class Trainer(BaseTrainer):
         group = _replica_group()
         if group is None:
             return super().get_metrics_result()
-        # Metric state is a sum over samples, so add up every replica's.
         values = [
-            mx.distributed.all_sum(v.value, group=group)
+            _combine(v.value, v.aggregation, group)
             for v in self.metrics_variables
         ]
         with StatelessScope(
@@ -424,10 +441,7 @@ class Trainer(BaseTrainer):
         self._weights_broadcast = True
         variables = self.trainable_variables + self.non_trainable_variables
         for v in variables:
-            # Sum bools as integers.
-            value = v.value.astype(mx.int32) if v.dtype == "bool" else v.value
-            value = distribution_lib.broadcast(value, group)
-            v.assign(value.astype(v.value.dtype))
+            v.assign(distribution_lib.broadcast(v.value, group))
         # Run the collectives now, while every process is here.
         mx.eval([v.value for v in variables])
 
@@ -633,6 +647,8 @@ class Trainer(BaseTrainer):
 
         self._symbolic_build(iterator=epoch_iterator)
         epoch_iterator.reset()
+        # Set after the build, so building runs no collective.
+        epoch_iterator.group = _replica_group()
 
         # Container that configures and calls callbacks.
         if not isinstance(callbacks, callbacks_module.CallbackList):
@@ -697,7 +713,10 @@ class Trainer(BaseTrainer):
                         # Callbacks
                         callbacks.on_train_batch_end(end_step, logs)
                         if self.stop_training:
+                            epoch_iterator.stop()
                             break
+                if epoch_iterator.stopped:
+                    self.stop_training = True
 
                 # Reattach state to model variables.
                 self.state_sync()
@@ -739,6 +758,10 @@ class Trainer(BaseTrainer):
 
                 callbacks.on_epoch_end(epoch, epoch_logs)
                 training_logs = epoch_logs
+                # A callback may stop only this process.
+                self.stop_training = epoch_iterator.agree_stop(
+                    self.stop_training
+                )
                 if self.stop_training:
                     break
 
@@ -778,6 +801,8 @@ class Trainer(BaseTrainer):
             raise ValueError(f"Arguments not recognized: {kwargs}")
         if use_cached_eval_dataset:
             epoch_iterator = self._eval_epoch_iterator
+            # Clear the last validation's group so the build doesn't vote.
+            epoch_iterator.group = None
         else:
             # Create an iterator that yields batches of input/target data.
             epoch_iterator = MLXEpochIterator(
@@ -792,6 +817,8 @@ class Trainer(BaseTrainer):
 
         self._symbolic_build(iterator=epoch_iterator)
         epoch_iterator.reset()
+        # Set after the build, so building runs no collective.
+        epoch_iterator.group = _replica_group()
 
         # Container that configures and calls callbacks.
         if not isinstance(callbacks, callbacks_module.CallbackList):
@@ -848,7 +875,10 @@ class Trainer(BaseTrainer):
                     )
                     callbacks.on_test_batch_end(end_step, logs)
                     if self.stop_evaluating:
+                        epoch_iterator.stop()
                         break
+            if epoch_iterator.stopped:
+                self.stop_evaluating = True
         finally:
             # Reattach the purged variables even if a step or callback raises.
             self.state_sync()
@@ -1100,7 +1130,82 @@ class Trainer(BaseTrainer):
 
 
 class MLXEpochIterator(EpochIterator):
+    """Epoch iterator that keeps the processes of `group` in step.
+
+    With a `group`, the processes agree on each step before running it, so
+    none waits alone in a collective when another stops or runs out of data.
+    """
+
+    def __init__(
+        self,
+        x,
+        y=None,
+        sample_weight=None,
+        batch_size=None,
+        steps_per_epoch=None,
+        shuffle=False,
+        class_weight=None,
+        steps_per_execution=1,
+    ):
+        super().__init__(
+            x,
+            y=y,
+            sample_weight=sample_weight,
+            batch_size=batch_size,
+            steps_per_epoch=steps_per_epoch,
+            shuffle=shuffle,
+            class_weight=class_weight,
+            steps_per_execution=steps_per_execution,
+        )
+        self.group = None
+        # Set when another process stops the loop.
+        self.stopped = False
+
     def __next__(self):
+        if self.group is None:
+            return self._next_chunk()
+        try:
+            begin_step, end_step, data = self._next_chunk()
+        except StopIteration:
+            data = []
+        # Every process sends its batch count, or -1 from stop(), and all
+        # run the fewest.
+        count = self._vote(len(data))
+        self.stopped = count < 0
+        if 0 <= count < len(data):
+            warnings.warn(
+                "This process has more batches than another process and "
+                "leaves the extra ones out of training and metrics. Make the "
+                "number of batches a multiple of the number of processes.",
+                stacklevel=2,
+            )
+            if count == 0:
+                self._end_epoch()
+        if count <= 0:
+            raise StopIteration
+        return begin_step, end_step, data[:count]
+
+    def stop(self):
+        """Send this process's stop in place of its next batch count."""
+        if self.group is not None:
+            self._vote(-1)
+
+    def agree_stop(self, stop):
+        """Return whether any process of `group` stops."""
+        if self.group is None:
+            return stop
+        return self._vote(-1 if stop else 0) < 0
+
+    def _vote(self, count):
+        count = distribution_lib.all_min(mx.array(count), self.group)
+        return count.item()
+
+    def _end_epoch(self):
+        # Close the epoch like running out of data, so the next starts fresh.
+        self._current_iterator = None
+        self.data_adapter.on_epoch_end()
+
+    def _next_chunk(self):
         begin_step, end_step, iterator = next(self._epoch_iterator)
         with self.catch_stop_iteration():
             buffer = next(iterator)

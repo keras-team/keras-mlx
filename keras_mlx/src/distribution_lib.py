@@ -108,11 +108,25 @@ def initialize_rng():
     rng_utils.set_random_seed(broadcast(seed, group).item())
 
 
+def all_sum(x, group):
+    """Return the sum of `x` over `group`, as int32 for bools."""
+    # Not every MLX distributed backend can sum bools.
+    if x.dtype == mx.bool_:
+        x = x.astype(mx.int32)
+    return mx.distributed.all_sum(x, group=group)
+
+
+def all_min(x, group):
+    """Return the elementwise min of `x` over `group`."""
+    return mx.distributed.all_min(x, group=group)
+
+
 def broadcast(x, group):
     """Return process 0's value of `x` on every process of `group`."""
     # MLX has no broadcast, so sum process 0's value with zeros.
-    x = x if group.rank() == 0 else mx.zeros_like(x)
-    return mx.distributed.all_sum(x, group=group)
+    # The same graph on every process keeps the collectives in order.
+    value = mx.where(group.rank() == 0, x, mx.zeros_like(x))
+    return all_sum(value, group).astype(x.dtype)
 
 
 def num_processes():
@@ -131,8 +145,8 @@ def distribute_tensor(tensor, layout):
         return tensor
     if any(axis is not None for axis in layout.axes):
         raise NotImplementedError(
-            "The MLX backend only supports replicated layouts, use "
-            f"`keras.distribution.DataParallel`. Received: layout={layout}"
+            "The MLX backend only supports replicated layouts, every axis "
+            f"must be `None`. Received: layout={layout}"
         )
     return tensor
 
