@@ -60,14 +60,15 @@ keras/src/ops/numpy_test.py::NumpyOneInputOpsDynamicShapeTest::test_argmin_negat
 # The test compares the endpoint to numpy's power exactly, and Metal's power
 # rounds 1 ulp differently. Remove once keras compares to the backend's power.
 keras/src/ops/numpy_test.py::NumpyTwoInputOpsCorrectnessTest::test_logspace
+# keras does not allow x64_mode explicit_x64 on mlx yet.
+keras/src/ops/operation_test.py::OperationTest::test_compute_output_spec_with_64bit_inputs
+keras/src/testing/op_test_case_test.py::CheckInputDtypesTest::test_capped_op_fails_only_in_explicit_x64
 # mlx has no float8 dtypes.
 keras/src/quantizers/float8_scaling_test.py::Float8ScalingTest::test_quantize_and_dequantize
 keras/src/quantizers/strategy_registry_test.py::ProjectionOnlyModeTest::test_model_quantize_skips_listing_lookup_layer
 # mlx hangs in a forked child, and on Linux the test forks workers that load
 # a model.
 keras/src/saving/saving_lib_test.py::SavingTest::test_load_model_concurrently
-# keras does not allow x64_mode explicit_x64 on mlx yet.
-keras/src/testing/op_test_case_test.py::CheckInputDtypesTest::test_capped_op_fails_only_in_explicit_x64
 # train_step and test_step take (state, data) as on jax, and the test only
 # uses that signature for jax.
 keras/src/trainers/trainer_test.py::TestTrainer::test_evaluate_with_custom_test_step_dict
