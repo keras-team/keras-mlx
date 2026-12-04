@@ -109,6 +109,7 @@ class Trainer(BaseTrainer):
         self.predict_function = None
         self._state_synced = True
         self._weights_broadcast = False
+        self._broadcast_optimizer = None
 
     def state_sync(self):
         if not getattr(self, "_mlx_state", None) or self._state_synced:
@@ -433,13 +434,20 @@ class Trainer(BaseTrainer):
         ):
             return super().get_metrics_result()
 
-    def _broadcast_weights(self):
+    def _broadcast_weights(self, optimizer=False):
         # Start every replica from the weights of process 0, once per model.
         group = _replica_group()
-        if group is None or self._weights_broadcast:
+        if group is None:
             return
-        self._weights_broadcast = True
-        variables = self.trainable_variables + self.non_trainable_variables
+        variables = []
+        if not self._weights_broadcast:
+            self._weights_broadcast = True
+            variables += self.trainable_variables + self.non_trainable_variables
+        if optimizer and self._broadcast_optimizer is not self.optimizer:
+            # Optimizers such as `ScheduleFreeAdamW` copy the weights when
+            # built, which is before this.
+            self._broadcast_optimizer = self.optimizer
+            variables += self.optimizer.variables
         for v in variables:
             v.assign(distribution_lib.broadcast(v.value, group))
         # Run the collectives now, while every process is here.
@@ -556,7 +564,7 @@ class Trainer(BaseTrainer):
     def make_train_function(self, force=False):
         if self.train_function is not None and not force:
             return
-        self._broadcast_weights()
+        self._broadcast_weights(optimizer=True)
         train_step = self._compile_step(self.train_step)
 
         step_function = self._make_function(train_step)
