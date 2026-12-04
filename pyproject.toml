@@ -25,7 +25,7 @@ classifiers = [
     "Topic :: Software Development",
 ]
 dependencies = [
-    "keras~=3.16.0.dev0",
+    "keras~=3.17.0.dev0",
     "numpy",
     # The base mlx wheel only ships the Python frontend. macOS gets the
     # native library through mlx-metal automatically, Linux only through
