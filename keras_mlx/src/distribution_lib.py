@@ -1,8 +1,9 @@
-"""Data parallel training across processes with `mlx.core.distributed`.
+"""Distributed training across processes with `mlx.core.distributed`.
 
-MLX gives each process one device, so a process is one replica. Variables
-stay replicated and the trainer averages the gradients over all processes.
-Sharded layouts, used by `ModelParallel`, are not supported.
+MLX gives each process one device. Variables stay replicated and the trainer
+averages the gradients over all processes. `ModelParallel` runs the same way
+when every mesh axis its layouts name has size 1. Processes that read the
+same data shard then run the same steps.
 """
 
 import json
@@ -140,14 +141,7 @@ def process_id():
 
 
 def distribute_tensor(tensor, layout):
-    """Return `tensor` unchanged, only replicated layouts are supported."""
-    if layout is None:
-        return tensor
-    if any(axis is not None for axis in layout.axes):
-        raise NotImplementedError(
-            "The MLX backend only supports replicated layouts, every axis "
-            f"must be `None`. Received: layout={layout}"
-        )
+    """Return `tensor` unchanged, a process keeps its own values."""
     return tensor
 
 

@@ -8,12 +8,26 @@ from keras_mlx.src.ops.core import convert_to_numpy
 from keras_mlx.src.ops.core import convert_to_tensor
 
 
+def _is_sharded(layout):
+    """Return whether `layout` splits a tensor over several processes."""
+    mesh = layout.device_mesh
+    sizes = dict(zip(mesh.axis_names, mesh.shape))
+    return any(sizes[axis] > 1 for axis in layout.axes if axis is not None)
+
+
 class Variable(KerasVariable):
     def _initialize_layout(self):
         # keras.distribution imports the backend, so read the global state.
         distribution = global_state.get_global_attribute("distribution")
         if self._layout is None and distribution is not None:
             self._layout = distribution.get_variable_layout(self)
+        if self._layout is not None and _is_sharded(self._layout):
+            raise NotImplementedError(
+                "The MLX backend only supports replicated variables. Every "
+                "axis of the layout must be `None` or a device mesh axis of "
+                f"size 1. Received: path={self.path}, shape={self.shape}, "
+                f"layout={self._layout}"
+            )
 
     def _initialize(self, value):
         # `get_variable_layout` reads the shape, so set it first.
