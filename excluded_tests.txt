@@ -61,6 +61,10 @@ keras/src/ops/numpy_test.py::NumpyOneInputOpsDynamicShapeTest::test_argmin_negat
 # rounds 1 ulp differently. Remove once keras compares to the backend's power.
 keras/src/ops/numpy_test.py::NumpyTwoInputOpsCorrectnessTest::test_logspace
 # keras does not allow x64_mode explicit_x64 on mlx yet.
+keras/src/ops/numpy_test.py::ArgmaxTest::test_intx
+keras/src/ops/numpy_test.py::ArgsortTest::test_intx
+keras/src/ops/numpy_test.py::ProdTest::test_intx
+keras/src/ops/numpy_test.py::SumTest::test_intx
 keras/src/ops/operation_test.py::OperationTest::test_compute_output_spec_with_64bit_inputs
 keras/src/testing/op_test_case_test.py::CheckInputDtypesTest::test_capped_op_fails_only_in_explicit_x64
 # mlx has no float8 dtypes.
