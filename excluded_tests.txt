@@ -55,7 +55,7 @@ keras/src/ops/math_test.py::MathOpsCorrectnessTest::test_istft6
 # open. Only the CPU order differs.
 keras/src/ops/numpy_test.py::NumpyOneInputOpsCorrectnessTest::test_argpartition_backend_specific
 # Metal flushes float32 subnormals to zero, so they tie with zero here.
-keras/src/ops/numpy_test.py::NumpyOneInputOpsDynamicShapeTest::test_argmax_negative_zero
+keras/src/ops/numpy_test.py::ArgmaxTest::test_negative_zero
 keras/src/ops/numpy_test.py::NumpyOneInputOpsDynamicShapeTest::test_argmin_negative_zero
 # The test compares the endpoint to numpy's power exactly, and Metal's power
 # rounds 1 ulp differently. Remove once keras compares to the backend's power.
