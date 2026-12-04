@@ -5,8 +5,10 @@ check that they end with the weights a single process gets on the global
 batches.
 """
 
+import contextlib
 import gc
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -23,6 +25,7 @@ from absl.testing import parameterized
 import keras
 from keras.src import testing
 from keras.src.backend import distribution_lib as backend_dlib
+from keras.src.backend.common.symbolic_scope import SymbolicScope
 from keras_mlx.src import trainer
 
 NUM_PROCESSES = 2
@@ -303,11 +306,228 @@ def _stop_worker(kind, rank):
     return results
 
 
-def _model_parallel_worker(mesh_shape, kernel_axis=None):
+def _mesh(mesh_shape):
+    """Return a batch and model mesh from a shape like "2x2"."""
     mesh_shape = tuple(int(size) for size in mesh_shape.split("x"))
-    mesh = keras.distribution.DeviceMesh(
+    return keras.distribution.DeviceMesh(
         mesh_shape, ["batch", "model"], keras.distribution.list_devices()
     )
+
+
+# Layouts for a (4, 6) variable. On a (2, 2) mesh the first two keep two
+# copies of each tile, and the last stacks the tiles out of rank order.
+SHARDED_LAYOUTS = {
+    "model": (None, "model"),
+    "rows": ("model",),
+    "batch_and_model": ("batch", "model"),
+    "model_and_batch": ("model", "batch"),
+}
+
+
+@contextlib.contextmanager
+def _no_collectives():
+    """Fail on any collective run inside the block."""
+
+    def collective(*args, **kwargs):
+        raise AssertionError("A collective ran.")
+
+    with (
+        mock.patch.object(mx.distributed, "all_gather", collective),
+        mock.patch.object(mx.distributed, "all_sum", collective),
+        mock.patch.object(mx.distributed, "all_min", collective),
+    ):
+        yield
+
+
+def _initializer():
+    return keras.initializers.RandomNormal(seed=1)
+
+
+def _tiles_worker(mesh_shape):
+    mesh = _mesh(mesh_shape)
+    results = {}
+    for name, axes in SHARDED_LAYOUTS.items():
+        layout = keras.distribution.TensorLayout(axes, mesh)
+        variable = keras.Variable(
+            _initializer(), shape=(4, 6), layout=layout, name=name
+        )
+        results[f"{name}_value"] = variable.numpy()
+        results[f"{name}_tile"] = np.asarray(variable._local_value)
+        variable.assign(np.arange(24, dtype="float32").reshape(4, 6))
+        results[f"{name}_assigned"] = variable.numpy()
+        variable.assign(-np.zeros((4, 6), "float32"))
+        results[f"{name}_signbit"] = np.signbit(variable.numpy())
+        for dtype in ("int32", "bfloat16"):
+            typed = keras.Variable(
+                np.arange(24).reshape(4, 6), dtype=dtype, layout=layout
+            )
+            value = typed.value
+            results[f"{name}_{dtype}"] = np.asarray(value.astype(mx.float32))
+            results[f"{name}_{dtype}_dtype"] = keras.backend.standardize_dtype(
+                value.dtype
+            )
+    # An initializer that draws from the global seed draws the whole value.
+    layout = keras.distribution.TensorLayout(("batch", "model"), mesh)
+    keras.utils.set_random_seed(5)
+    whole = keras.Variable(keras.initializers.GlorotUniform(), shape=(4, 6))
+    keras.utils.set_random_seed(5)
+    sharded = keras.Variable(
+        keras.initializers.GlorotUniform(), shape=(4, 6), layout=layout
+    )
+    results["drawn"] = sharded.numpy()
+    results["drawn_whole"] = whole.numpy()
+    return results
+
+
+def _storage_worker():
+    mesh = _mesh("1x2")
+    rank = backend_dlib.process_id()
+    layout = keras.distribution.TensorLayout([None, "model"], mesh)
+    variable = keras.Variable(
+        _initializer(), shape=(4, 6), layout=layout, name="kernel"
+    )
+    results = {
+        "numpy": variable.numpy(),
+        "array": np.asarray(variable),
+        "converted": keras.ops.convert_to_numpy(variable),
+        "tensor": np.asarray(keras.ops.convert_to_tensor(variable)),
+        "plus_one": np.asarray(variable + 1),
+        "row": np.asarray(variable[1]),
+        "repr": repr(variable),
+    }
+    with _no_collectives():
+        mapped = mx.ones((4, 6))
+        with keras.StatelessScope(state_mapping=[(variable, mapped)]):
+            results["mapped"] = np.asarray(variable.value)
+        with SymbolicScope():
+            results["symbolic_shape"] = variable.value.shape
+    variable.assign_add(np.ones((4, 6), "float32"))
+    variable.assign_sub(np.full((4, 6), 2, "float32"))
+    results["minus_one"] = variable.numpy()
+    results["tile_assign_raises"] = False
+    try:
+        variable.assign(np.ones((4, 3), "float32"))
+    except ValueError:
+        results["tile_assign_raises"] = True
+    variable._assign_local(mx.full((4, 3), rank, mx.float32))
+    results["assigned_local"] = variable.numpy()
+
+    ints = keras.Variable(
+        np.arange(8, dtype="int32").reshape(4, 2),
+        layout=keras.distribution.TensorLayout(["model", None], mesh),
+    )
+    halves = keras.Variable(
+        initializer="ones",
+        shape=(4,),
+        dtype="bfloat16",
+        layout=keras.distribution.TensorLayout(["model"], mesh),
+    )
+    scalar = keras.Variable(
+        3.0, layout=keras.distribution.TensorLayout([], mesh)
+    )
+    results.update(
+        ints=ints.numpy(),
+        dtypes=[ints.dtype, halves.dtype],
+        halves=halves.numpy().astype("float32"),
+        scalar=scalar.numpy(),
+        scalar_sharded=scalar._shard is not None,
+    )
+
+    # The tile owns its buffer, so the whole value is freed once drawn.
+    # mx.contiguous can share the buffer of a slice of contiguous rows.
+    for name, axes in (("columns", [None, "model"]), ("rows", ["model", None])):
+        gc.collect()
+        before = mx.get_active_memory()
+        big = keras.Variable(
+            _initializer(),
+            shape=(1024, 1024),
+            layout=keras.distribution.TensorLayout(axes, mesh),
+        )
+        gc.collect()
+        results[f"{name}_held_bytes"] = mx.get_active_memory() - before
+        results[f"{name}_tile_bytes"] = big._local_value.nbytes
+        del big
+
+    expected = _model(seed=0)
+    layout_map = keras.distribution.LayoutMap(mesh)
+    layout_map[".*kernel"] = ("model", None)
+    keras.distribution.set_distribution(
+        keras.distribution.ModelParallel(
+            layout_map=layout_map, auto_shard_dataset=False
+        )
+    )
+    model = _model(seed=0)
+    expected.optimizer.build(expected.trainable_variables)
+    model.optimizer.build(model.trainable_variables)
+    summaries = []
+    for m in (model, expected):
+        lines = []
+        m.summary(
+            print_fn=lambda text, **kwargs: lines.extend(text.split("\n"))
+        )
+        summaries.append([line for line in lines if "params" in line])
+    results.update(
+        weights=_flat_weights(model),
+        expected_weights=_flat_weights(expected),
+        count_params=[model.count_params(), expected.count_params()],
+        summaries=summaries,
+        optimizer_shapes=[
+            str([v.shape for v in m.optimizer.variables])
+            for m in (model, expected)
+        ],
+        kernel_tile_shape=model.layers[0].kernel._local_value.shape,
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        weights_path = os.path.join(directory, "model.weights.h5")
+        model.save_weights(weights_path)
+        loaded = _model(seed=1)
+        loaded.load_weights(weights_path)
+        results["loaded"] = _flat_weights(loaded)
+        model_path = os.path.join(directory, "model.keras")
+        model.save(model_path)
+        restored = keras.saving.load_model(model_path)
+        results["restored"] = _flat_weights(restored)
+        # Each file holds the whole weights.
+        distribution = keras.distribution.distribution()
+        keras.distribution.set_distribution(None)
+        try:
+            loaded = _model(seed=1)
+            loaded.load_weights(weights_path)
+            restored = keras.saving.load_model(model_path)
+        finally:
+            keras.distribution.set_distribution(distribution)
+        results["loaded_whole"] = _flat_weights(loaded)
+        results["restored_whole"] = _flat_weights(restored)
+    model.set_weights([2 * w for w in expected.get_weights()])
+    results["set_weights"] = _flat_weights(model)
+    x, y = _data()
+    errors = []
+    for run in (
+        lambda: model.fit(x, y, verbose=0),
+        lambda: model.evaluate(x, y, verbose=0),
+        lambda: model.predict(x, verbose=0),
+    ):
+        try:
+            with _no_collectives():
+                run()
+        except NotImplementedError as e:
+            errors.append(str(e))
+    results["errors"] = errors
+
+    keras.distribution.set_distribution(keras.distribution.DataParallel())
+    layout = keras.distribution.TensorLayout(
+        ["batch", None], keras.distribution.distribution().device_mesh
+    )
+    weight = keras.layers.Layer().add_weight(
+        shape=(4, 6), initializer=_initializer(), layout=layout
+    )
+    results["data_parallel_tile"] = np.asarray(weight._local_value)
+    results["data_parallel_value"] = weight.numpy()
+    return results
+
+
+def _model_parallel_worker(mesh_shape, kernel_axis=None):
+    mesh = _mesh(mesh_shape)
     layout_map = keras.distribution.LayoutMap(mesh)
     if kernel_axis is not None:
         layout_map[".*kernel"] = (None, kernel_axis)
@@ -384,8 +604,13 @@ def _conditional_state_worker(rank, assigning_rank):
 
 def _worker(out_dir, kind, *args):
     keras.distribution.initialize()
-    if kind == "model_parallel":
-        results = _model_parallel_worker(*args)
+    workers = {
+        "model_parallel": _model_parallel_worker,
+        "tiles": _tiles_worker,
+        "storage": _storage_worker,
+    }
+    if kind in workers:
+        results = workers[kind](*args)
         rank = backend_dlib.process_id()
         np.savez(os.path.join(out_dir, f"{rank}.npz"), **results)
         return
@@ -680,29 +905,121 @@ class DataParallelTest(testing.TestCase):
         variable = keras.Variable(np.ones((2, 3)), layout=layout)
         self.assertAllEqual(variable, np.ones((2, 3)))
 
-    def test_sharded_layout_raises(self):
-        mesh = keras.distribution.DeviceMesh(
-            (2, 1), ["batch", "model"], ["cpu:0"] * 2
-        )
-        layout = keras.distribution.TensorLayout(["batch", None], mesh)
-        message = (
-            r"Every axis of the layout must be `None` or a device mesh axis "
-            r"of size 1. Received: path=kernel, shape=\(2, 3\), layout="
-        )
-        with self.assertRaisesRegex(NotImplementedError, message):
-            keras.Variable(np.ones((2, 3)), layout=layout, name="kernel")
-        with self.assertRaisesRegex(NotImplementedError, "path=layer/kernel"):
-            keras.layers.Layer(name="layer").add_weight(
-                shape=(2, 3), initializer="ones", layout=layout, name="kernel"
-            )
-
-    def test_sharded_layout_raises_before_initializer_eval(self):
+    def test_sharded_layout_needs_one_device_per_process(self):
         mesh = keras.distribution.DeviceMesh((2,), ["batch"], ["cpu:0"] * 2)
-        layout = keras.distribution.TensorLayout(["batch"], mesh)
+        layout = keras.distribution.TensorLayout(["batch", None], mesh)
+        with self.assertRaisesRegex(ValueError, "one device per process"):
+            keras.Variable(np.ones((2, 3)), layout=layout)
+        # It fails before the initial value is evaluated.
         with mock.patch("mlx.core.eval") as evaluate:
-            with self.assertRaises(NotImplementedError):
-                keras.Variable(initializer="ones", shape=(2,), layout=layout)
+            with self.assertRaisesRegex(ValueError, "one device per process"):
+                keras.Variable(initializer="ones", shape=(2, 3), layout=layout)
         evaluate.assert_not_called()
+
+    @parameterized.named_parameters(("2x2", (2, 2)), ("4x1", (4, 1)))
+    def test_layout_needs_distinct_mesh_axis_names(self, shape):
+        mesh = keras.distribution.DeviceMesh(
+            shape, ["model", "model"], [f"cpu:{i}" for i in range(4)]
+        )
+        layout = keras.distribution.TensorLayout(["model"], mesh)
+        # With (4, 1) the last size would win and replicate the variable.
+        with self.assertRaisesRegex(ValueError, "different names"):
+            keras.Variable(np.ones((4,)), layout=layout)
+        with self.assertRaisesRegex(ValueError, "different names"):
+            keras.distribution.distribute_tensor(np.ones((4,)), layout)
+
+    def test_ternary_dense_with_a_sharded_kernel_cannot_quantize(self):
+        mesh = keras.distribution.DeviceMesh(
+            (1, 2), ["batch", "model"], ["cpu:0", "cpu:1"]
+        )
+        layout_map = keras.distribution.LayoutMap(mesh)
+        layout_map[".*kernel"] = (None, "model")
+        with (
+            mock.patch.object(backend_dlib, "num_processes", lambda: 2),
+            mock.patch.object(backend_dlib, "process_id", lambda: 0),
+        ):
+            keras.distribution.set_distribution(
+                keras.distribution.ModelParallel(layout_map=layout_map)
+            )
+            model = keras.Sequential(
+                [keras.Input((4,)), keras.layers.TernaryDense(8, name="t")]
+            )
+            with (
+                _no_collectives(),
+                self.assertRaisesRegex(
+                    NotImplementedError, re.escape("paths=['sequential/t']")
+                ),
+            ):
+                model.quantize("ternary", verbose=False)
+        self.assertFalse(model.layers[0]._is_quantized)
+
+    def test_ternary_quantize_skips_unbuilt_layers(self):
+        class Unused(keras.Model):
+            def __init__(self):
+                super().__init__()
+                self.used = keras.layers.Dense(2)
+                self.unused = keras.layers.TernaryDense(2)
+
+            def call(self, x):
+                return self.used(x)
+
+        model = Unused()
+        model(np.ones((1, 4), "float32"))
+        with self.assertRaisesRegex(ValueError, "isn't yet built"):
+            model.quantize("ternary", verbose=False)
+
+    def test_sharded_layout_must_fit_the_shape(self):
+        mesh = keras.distribution.DeviceMesh((2,), ["batch"], ["cpu:0"] * 2)
+        layout = keras.distribution.TensorLayout(["batch", None], mesh)
+        # The second has fewer rows than tiles.
+        for shape in ((3, 2), (1, 2)):
+            message = (
+                "Each sharded dimension must split evenly over its device "
+                f"mesh axis. Received: path=kernel, shape={shape}, layout="
+            )
+            with self.assertRaisesRegex(ValueError, re.escape(message)):
+                keras.Variable(
+                    initializer="ones",
+                    shape=shape,
+                    layout=layout,
+                    name="kernel",
+                )
+        # A layout that leaves the variable whole is checked too.
+        one = keras.distribution.DeviceMesh((1,), ["batch"], ["cpu:0"])
+        for test_mesh in (mesh, one):
+            for axes, shape in (
+                (["batch", None, None], (2, 3)),
+                ([None, None], ()),
+                (["batch"], ()),
+            ):
+                layout = keras.distribution.TensorLayout(axes, test_mesh)
+                with self.assertRaisesRegex(ValueError, "more axes than"):
+                    keras.Variable(
+                        initializer="ones", shape=shape, layout=layout
+                    )
+            layout = keras.distribution.TensorLayout(
+                ["batch", "batch"], test_mesh
+            )
+            with self.assertRaisesRegex(ValueError, "only once"):
+                keras.Variable(initializer="ones", shape=(2, 2), layout=layout)
+
+    def test_unsharded_layouts_run_no_collective(self):
+        mesh = keras.distribution.DeviceMesh(
+            (1, 1), ["batch", "model"], keras.distribution.list_devices()
+        )
+        layout_map = keras.distribution.LayoutMap(mesh)
+        layout_map[".*kernel"] = ("batch", "model")
+        keras.distribution.set_distribution(
+            keras.distribution.ModelParallel(layout_map=layout_map)
+        )
+        x, y = _data()
+        with _no_collectives(), tempfile.TemporaryDirectory() as directory:
+            model = _model(seed=0)
+            model.fit(x, y, verbose=0)
+            model.predict(x, verbose=0)
+            model.set_weights(model.get_weights())
+            model.save_weights(os.path.join(directory, "model.weights.h5"))
+        self.assertIsNone(model.layers[0].kernel._shard)
 
     def test_layout_from_distribution(self):
         keras.distribution.set_distribution(keras.distribution.DataParallel())
@@ -710,14 +1027,14 @@ class DataParallelTest(testing.TestCase):
         layer.build((None, 2))
         self.assertEqual(layer.kernel._layout.axes, (None, None))
 
-    def test_sharded_rule_from_distribution_raises(self):
+    def test_sharded_rule_needs_one_device_per_process(self):
         mesh = keras.distribution.DeviceMesh((2,), ["batch"], ["cpu:0"] * 2)
         layout_map = keras.distribution.LayoutMap(mesh)
         layout_map["dense/kernel"] = ("batch", None)
         keras.distribution.set_distribution(
             keras.distribution.ModelParallel(layout_map=layout_map)
         )
-        with self.assertRaisesRegex(NotImplementedError, "path=dense/kernel"):
+        with self.assertRaisesRegex(ValueError, "one device per process"):
             keras.layers.Dense(3, name="dense").build((None, 2))
 
     def test_mesh_size_must_match_processes(self):
@@ -880,6 +1197,81 @@ class DataParallelTest(testing.TestCase):
                 result["evaluated"],
                 [evaluated[key] for key in sorted(evaluated)],
             )
+
+    @parameterized.named_parameters(("1x2", 1, 2), ("2x2", 2, 2))
+    def test_sharded_variables(self, batch, model):
+        results = self._run_workers(
+            "tiles", f"{batch}x{model}", num_processes=batch * model
+        )
+        expected = np.asarray(_initializer()((4, 6)))
+        sizes = {"batch": batch, "model": model}
+        for rank, result in enumerate(results):
+            index = dict(zip(("batch", "model"), divmod(rank, model)))
+            for name, axes in SHARDED_LAYOUTS.items():
+                tile = expected
+                for dim, axis in enumerate(axes):
+                    if axis is not None:
+                        tile = np.split(tile, sizes[axis], dim)[index[axis]]
+                self.assertAllClose(result[f"{name}_value"], expected)
+                self.assertAllClose(result[f"{name}_tile"], tile)
+                self.assertAllEqual(
+                    result[f"{name}_assigned"], np.arange(24).reshape(4, 6)
+                )
+                self.assertTrue(result[f"{name}_signbit"].all())
+                for dtype in ("int32", "bfloat16"):
+                    self.assertAllEqual(
+                        result[f"{name}_{dtype}"], np.arange(24).reshape(4, 6)
+                    )
+                    self.assertEqual(result[f"{name}_{dtype}_dtype"], dtype)
+            self.assertAllEqual(result["drawn"], result["drawn_whole"])
+
+    def test_sharded_variable_storage(self):
+        results = self._run_workers("storage")
+        expected = np.asarray(_initializer()((4, 6)))
+        for rank, result in enumerate(results):
+            for key in ("numpy", "array", "converted", "tensor"):
+                self.assertAllClose(result[key], expected)
+            self.assertAllClose(result["plus_one"], expected + 1)
+            self.assertAllClose(result["row"], expected[1])
+            self.assertAllClose(result["minus_one"], expected - 1)
+            self.assertTrue(result["tile_assign_raises"])
+            self.assertNotIn("value", str(result["repr"]))
+            self.assertAllEqual(result["mapped"], np.ones((4, 6)))
+            self.assertAllEqual(result["symbolic_shape"], (4, 6))
+            self.assertAllEqual(
+                result["assigned_local"], np.repeat([[0, 1]] * 4, 3, axis=1)
+            )
+            self.assertAllEqual(result["ints"], np.arange(8).reshape(4, 2))
+            self.assertAllEqual(result["dtypes"], ["int32", "bfloat16"])
+            self.assertAllEqual(result["halves"], np.ones(4))
+            self.assertEqual(result["scalar"], 3.0)
+            self.assertFalse(result["scalar_sharded"])
+            # Only the tile stays, half of the 4 MiB value.
+            for name in ("columns", "rows"):
+                tile_bytes = result[f"{name}_tile_bytes"]
+                self.assertEqual(tile_bytes, 2**21)
+                self.assertLess(result[f"{name}_held_bytes"], 1.5 * tile_bytes)
+
+            self.assertAllEqual(result["kernel_tile_shape"], (2, 8))
+            self.assertAllClose(result["weights"], result["expected_weights"])
+            self.assertEqual(*result["count_params"])
+            self.assertAllEqual(*result["summaries"])
+            self.assertEqual(*result["optimizer_shapes"])
+            self.assertAllClose(result["loaded"], result["weights"])
+            self.assertAllClose(result["restored"], result["weights"])
+            for key in ("loaded_whole", "restored_whole"):
+                self.assertAllClose(result[key], result["expected_weights"])
+            self.assertAllClose(
+                result["set_weights"], 2 * result["expected_weights"]
+            )
+            self.assertLen(result["errors"], 3)
+            for error in result["errors"]:
+                self.assertIn("sharded variables", error)
+                self.assertIn("dense", error)
+
+            rows = slice(2 * rank, 2 * rank + 2)
+            self.assertAllClose(result["data_parallel_tile"], expected[rows])
+            self.assertAllClose(result["data_parallel_value"], expected)
 
     def test_metric_aggregation(self):
         results = self._run_workers("metrics")
