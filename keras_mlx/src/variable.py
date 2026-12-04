@@ -1,3 +1,5 @@
+import contextlib
+
 import mlx.core as mx
 import numpy as np
 
@@ -9,6 +11,24 @@ from keras.src.backend.common.symbolic_scope import in_symbolic_scope
 from keras_mlx.src import distribution_lib
 from keras_mlx.src.ops.core import convert_to_numpy
 from keras_mlx.src.ops.core import convert_to_tensor
+
+# Set per thread while the optimizer updates tiles.
+_TILE_SHAPES = "mlx_tile_shapes"
+
+
+@contextlib.contextmanager
+def tile_shapes():
+    """Make sharded variables report their tile shape in this thread.
+
+    The optimizer updates tiles in a `StatelessScope`, which checks each
+    value against the shape of its variable.
+    """
+    previous = global_state.get_global_attribute(_TILE_SHAPES)
+    global_state.set_global_attribute(_TILE_SHAPES, True)
+    try:
+        yield
+    finally:
+        global_state.set_global_attribute(_TILE_SHAPES, previous)
 
 
 class Variable(KerasVariable):
@@ -30,6 +50,14 @@ class Variable(KerasVariable):
             self._shard = distribution_lib.get_shard(
                 self._layout, self._shape, self.path
             )
+
+    @property
+    def shape(self):
+        if self._shard is not None and global_state.get_global_attribute(
+            _TILE_SHAPES
+        ):
+            return self._shard.tile_shape
+        return self._shape
 
     @property
     def value(self):

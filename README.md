@@ -141,9 +141,17 @@ the first import.
   as on the JAX backend. Pass a `keras.random.SeedGenerator` as the seed.
 - A custom `train_step`, `test_step` or `predict_step` takes `(state, data)`,
   as on the JAX backend.
-- `keras.distribution.DataParallel` is supported, with one process per
-  device. `ModelParallel` works when every variable layout is replicated, that
-  is each axis is `None` or a device mesh axis of size 1.
+- `DataParallel` and `ModelParallel` run one process per device. Training
+  sharded variables needs a built-in optimizer that updates each element on
+  its own, such as SGD or Adam, and does not support `clipnorm`,
+  `global_clipnorm`, constraints on sharded variables, a custom
+  `train_step`, sharded metrics or `mixed_float16`. Layer output layouts can
+  split only the batch axis.
+- Every process must make the same calls on a model, in the same build
+  state, and the same reads of sharded variables, or they wait for each other
+  forever. Outside a distribution scope, `fit()`, `train_on_batch()` and
+  `evaluate()` raise on sharded variables. The first train step that assigns
+  a float non-trainable value runs again, Python side effects included.
 - An MLX array can't be evaluated on a thread other than the one that created
   it, so Keras utilities that build batches on a Grain worker thread, such as
   `image_dataset_from_directory` with Grain, fail.
