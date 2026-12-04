@@ -1,14 +1,20 @@
 """Distributed training across processes with `mlx.core.distributed`.
 
 MLX gives each process one device. The trainer averages the gradients of
-replicated variables over all processes. `ModelParallel` runs the same way
-when every mesh axis its layouts name has size 1. Processes that read the
-same data shard then run the same steps.
+replicated variables over all processes. Processes that read the same data
+shard run the same steps.
 
-A variable whose layout shards it holds only this process's tile, and the
-whole value exists only while it is read. Reading it, for example with
-`numpy()`, `get_weights()` or `save()`, gathers the tiles from every process,
-so every process must make the same reads in the same order.
+With `ModelParallel`, a variable whose layout names a mesh axis of size
+more than 1 holds only this process's tile. A train step gathers the whole
+values for the forward pass, averages the gradients and updates the tiles, so
+the weights are whole only during a step and the optimizer slots never are.
+Training sharded variables needs an optimizer that updates each element on
+its own, with no `clipnorm`, `global_clipnorm` or constraint on them.
+
+Reading a sharded variable outside a train step gathers it too, for example
+with `numpy()`, `get_weights()`, `save()`, `evaluate()` or `predict()`, so
+every process must make the same reads in the same order. Every process
+saves, each to its own path, since they would all write a shared one at once.
 """
 
 import json
@@ -232,8 +238,10 @@ class _Shard:
             # all_gather would move every replica of a tile, all_sum moves
             # two copies of the value. -0.0 keeps the sign of a -0.0 tile.
             value = mx.full(self.shape, -0.0, tile.dtype)
-            if self.owner:
-                value[self.slices] = tile
+            # `where` keeps the graph the same on every process. MLX pairs
+            # collectives in graph order, so queued steps would mismatch.
+            zeros = mx.full(tile.shape, -0.0, tile.dtype)
+            value[self.slices] = mx.where(self.owner, tile, zeros)
             return all_sum(value, group).astype(tile.dtype)
         tiles = mx.distributed.all_gather(tile[None], group=group)
         if self.order is not None:

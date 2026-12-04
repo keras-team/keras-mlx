@@ -469,19 +469,6 @@ def _storage_worker():
         results["restored"] = _flat_weights(keras.saving.load_model(path))
     model.set_weights([2 * w for w in expected.get_weights()])
     results["set_weights"] = _flat_weights(model)
-    x, y = _data()
-    errors = []
-    for run in (
-        lambda: model.fit(x, y, verbose=0),
-        lambda: model.evaluate(x, y, verbose=0),
-        lambda: model.predict(x, verbose=0),
-    ):
-        try:
-            with _no_collectives():
-                run()
-        except NotImplementedError as e:
-            errors.append(str(e))
-    results["errors"] = errors
 
     keras.distribution.set_distribution(keras.distribution.DataParallel())
     layout = keras.distribution.TensorLayout(
@@ -514,12 +501,249 @@ def _model_parallel_worker(mesh_shape, kernel_axis=None):
     }
 
 
+# Optimizers that train sharded variables, built fresh for each run.
+SHARDED_OPTIMIZERS = {
+    "sgd": lambda: keras.optimizers.SGD(0.05, momentum=0.9, nesterov=True),
+    "adam": lambda: keras.optimizers.Adam(0.01),
+    "adamw": lambda: keras.optimizers.AdamW(0.01, weight_decay=0.1),
+    "rmsprop": lambda: keras.optimizers.RMSprop(0.01),
+    "adagrad": lambda: keras.optimizers.Adagrad(0.05),
+    "adadelta": lambda: keras.optimizers.Adadelta(1.0),
+    "adamax": lambda: keras.optimizers.Adamax(0.01),
+    "nadam": lambda: keras.optimizers.Nadam(0.01),
+    "lion": lambda: keras.optimizers.Lion(0.001),
+    "ftrl": lambda: keras.optimizers.Ftrl(0.05),
+    "schedule_free": lambda: keras.optimizers.ScheduleFreeAdamW(0.01),
+    "ema_clipvalue": lambda: keras.optimizers.Adam(
+        0.01, clipvalue=0.1, use_ema=True, ema_overwrite_frequency=3
+    ),
+}
+# Runs that change how the steps run, all with Adam.
+SHARDED_RUNS = {
+    "steps_per_execution": dict(steps_per_execution=3),
+    "uncompiled": dict(jit_compile=False),
+}
+
+
+def _sharded_runs():
+    """Return the compile arguments of each sharded training run."""
+    runs = {
+        name: {"optimizer": make()} for name, make in SHARDED_OPTIMIZERS.items()
+    }
+    runs.update(SHARDED_RUNS)
+    return runs
+
+
+class _CustomStep(keras.Sequential):
+    def train_step(self, state, data):
+        return super().train_step(state, data)
+
+
+class _Counts(keras.metrics.Metric):
+    """Counts of each label sign, a metric state with a dimension."""
+
+    def __init__(self):
+        super().__init__(name="counts")
+        self.counts = self.add_variable((2,), "zeros", name="counts")
+
+    def update_state(self, y_true, y_pred, sample_weight=None):
+        positive = keras.ops.sum(keras.ops.cast(y_true > 0, "float32"))
+        total = keras.ops.cast(keras.ops.shape(y_true)[0], "float32")
+        self.counts.assign_add(keras.ops.stack([total - positive, positive]))
+
+    def result(self):
+        return keras.ops.convert_to_tensor(self.counts)
+
+
+def _sharded_model(
+    norm,
+    optimizer="adam",
+    model_class=None,
+    kernel_constraint=None,
+    frozen=False,
+    **kwargs,
+):
+    """Return a model that the sharded layouts fit."""
+    keras.utils.set_random_seed(0)
+    layers = [
+        keras.Input((4,)),
+        keras.layers.Dense(
+            8, kernel_constraint=kernel_constraint, name="first"
+        ),
+    ]
+    if norm:
+        layers.append(keras.layers.BatchNormalization(name="norm"))
+    layers += [
+        keras.layers.ReLU(),
+        keras.layers.Dense(8, activation="relu", name="second"),
+        keras.layers.Dense(1, name="out"),
+    ]
+    model = (model_class or keras.Sequential)(layers)
+    model.get_layer("second").trainable = not frozen
+    metrics = kwargs.pop("metrics", ["mae"])
+    model.compile(optimizer=optimizer, loss="mse", metrics=metrics, **kwargs)
+    return model
+
+
+# Options that need whole tensors, built in the test so the distribution
+# shards their variables, and the error each one raises.
+REJECTED_OPTIONS = {
+    "lamb": (lambda: {"optimizer": "lamb"}, "Received: optimizer=Lamb"),
+    "adafactor": (
+        lambda: {"optimizer": "adafactor"},
+        "Received: optimizer=Adafactor",
+    ),
+    "loss_scale": (
+        lambda: {
+            "optimizer": keras.optimizers.LossScaleOptimizer(
+                keras.optimizers.Adam()
+            )
+        },
+        "Received: optimizer=LossScaleOptimizer",
+    ),
+    "clipnorm": (
+        lambda: {"optimizer": keras.optimizers.Adam(clipnorm=1.0)},
+        "Received: clipnorm=1.0",
+    ),
+    "global_clipnorm": (
+        lambda: {"optimizer": keras.optimizers.Adam(global_clipnorm=1.0)},
+        "Received: global_clipnorm=1.0",
+    ),
+    "constraint": (
+        lambda: {"kernel_constraint": keras.constraints.MaxNorm()},
+        "first/kernel, constraint=",
+    ),
+    "custom_train_step": (
+        lambda: {"model_class": _CustomStep},
+        "Received: train_step=_CustomStep.train_step",
+    ),
+    "sharded_metric": (
+        lambda: {"metrics": [_Counts()]},
+        "Received: paths=['counts/counts']",
+    ),
+}
+
+
+def _sharded_layout_map(mesh):
+    layout_map = keras.distribution.LayoutMap(mesh)
+    layout_map[".*first/kernel"] = (None, "model")
+    layout_map[".*first/bias"] = ("model",)
+    # The batch norm state, trainable and not.
+    layout_map[".*norm/.*"] = ("model",)
+    layout_map[".*second/kernel"] = ("batch", "model")
+    layout_map[".*out/kernel"] = ("model", None)
+    layout_map[".*counts"] = ("model",)
+    return layout_map
+
+
+def _train_worker(mesh_shape):
+    mesh = _mesh(mesh_shape)
+    distribution = keras.distribution.ModelParallel(
+        layout_map=_sharded_layout_map(mesh)
+    )
+    keras.distribution.set_distribution(distribution)
+    # Batch norm normalizes each process's batch, so it matches one process
+    # only when every process reads the whole batch.
+    norm = mesh.shape[0] == 1
+    x, y = _data()
+    shard = distribution.data_shard_id
+    rows = slice(shard * PER_PROCESS_BATCH, (shard + 1) * PER_PROCESS_BATCH)
+    results = {}
+    for name, kwargs in _sharded_runs().items():
+        model = _sharded_model(norm, **kwargs)
+        kernel = model.layers[0].kernel
+        if not kernel._shard.owner:
+            # A replica that differs from the first holder of its tile.
+            kernel._assign_local(kernel._local_value + 1)
+        history = model.fit(
+            _Batches(x, y),
+            validation_data=_Batches(x, y),
+            epochs=2,
+            shuffle=False,
+            verbose=0,
+        )
+        evaluated = model.evaluate(_Batches(x, y), return_dict=True, verbose=0)
+        sharded = [
+            v
+            for v in model.variables + model.optimizer.variables
+            if v._shard is not None
+        ]
+        sharded_trainable = [
+            v for v in model.trainable_variables if v._shard is not None
+        ]
+        sharded_slots = [
+            v for v in model.optimizer.variables if v._shard is not None
+        ]
+        results.update(
+            {
+                f"{name}_weights": _flat_weights(model),
+                f"{name}_evaluated": [evaluated[k] for k in sorted(evaluated)],
+                f"{name}_predicted": model.predict(_Batches(x, y), verbose=0),
+                f"{name}_called": np.asarray(model(x[:PER_PROCESS_BATCH])),
+                f"{name}_tile_shapes": [
+                    str(v._local_value.shape) for v in sharded
+                ],
+                f"{name}_expected_tile_shapes": [
+                    str(v._shard.tile_shape) for v in sharded
+                ],
+                f"{name}_first_tile": np.asarray(kernel._local_value),
+                f"{name}_sharded_counts": [
+                    len(sharded_trainable),
+                    len(sharded_slots),
+                ],
+                **{f"{name}_{k}": v for k, v in history.history.items()},
+            }
+        )
+    model = _sharded_model(norm)
+    results["on_batch"] = [
+        model.train_on_batch(x[rows], y[rows]),
+        model.test_on_batch(x[rows], y[rows]),
+    ]
+    results["predicted_on_batch"] = model.predict_on_batch(x[rows])
+    results["on_batch_weights"] = _flat_weights(model)
+    with tempfile.TemporaryDirectory() as directory:
+        # Every process saves, each to its own path.
+        path = os.path.join(directory, "model.keras")
+        model.save(path)
+        restored = keras.saving.load_model(path)
+        results["restored"] = [_flat_weights(m) for m in (model, restored)]
+        results["restored_optimizer"] = [
+            np.concatenate([np.ravel(v) for v in m.optimizer.variables])
+            for m in (model, restored)
+        ]
+    return results
+
+
+def _state_worker(mesh_shape=None):
+    if mesh_shape is None:
+        distribution = keras.distribution.DataParallel()
+    else:
+        distribution = keras.distribution.ModelParallel(
+            layout_map=_sharded_layout_map(_mesh(mesh_shape))
+        )
+    keras.distribution.set_distribution(distribution)
+    x, y = _data()
+    # Each data shard reads other rows, so the batch norm statistics differ
+    # between them, and the second layer is frozen.
+    model = _sharded_model(norm=True, frozen=True)
+    frozen = model.get_layer("second").kernel
+    before = np.asarray(frozen)
+    model.fit(_Batches(x, y), epochs=2, shuffle=False, verbose=0)
+    return {
+        "weights": _flat_weights(model),
+        "frozen": [before, np.asarray(frozen)],
+        "sharded": [v.path for v in model.variables if v._shard is not None],
+    }
+
+
 def _worker(out_dir, kind, *args):
     keras.distribution.initialize()
     workers = {
         "model_parallel": _model_parallel_worker,
         "tiles": _tiles_worker,
         "storage": _storage_worker,
+        "train": _train_worker,
+        "state": _state_worker,
     }
     if kind in workers:
         results = workers[kind](*args)
@@ -736,6 +960,55 @@ class DataParallelTest(testing.TestCase):
         with self.assertRaisesRegex(ValueError, "only once"):
             keras.Variable(initializer="ones", shape=(2, 2), layout=layout)
 
+    @parameterized.named_parameters(
+        (name, *option) for name, option in REJECTED_OPTIONS.items()
+    )
+    def test_sharded_training_raises_before_collectives(
+        self, make_kwargs, message
+    ):
+        mesh = keras.distribution.DeviceMesh(
+            (1, 2), ["batch", "model"], ["cpu:0", "cpu:1"]
+        )
+        x, y = _data()
+        # Shard as process 0 of 2. The error comes before any collective.
+        with (
+            mock.patch.object(backend_dlib, "num_processes", lambda: 2),
+            mock.patch.object(backend_dlib, "process_id", lambda: 0),
+        ):
+            keras.distribution.set_distribution(
+                keras.distribution.ModelParallel(
+                    layout_map=_sharded_layout_map(mesh)
+                )
+            )
+            model = _sharded_model(norm=False, **make_kwargs())
+            with (
+                _no_collectives(),
+                self.assertRaisesRegex(NotImplementedError, re.escape(message)),
+            ):
+                model.fit(_Batches(x, y), verbose=0)
+
+    def test_sharded_training_needs_the_distribution(self):
+        mesh = keras.distribution.DeviceMesh(
+            (1, 2), ["batch", "model"], ["cpu:0", "cpu:1"]
+        )
+        x, y = _data()
+        with (
+            mock.patch.object(backend_dlib, "num_processes", lambda: 2),
+            mock.patch.object(backend_dlib, "process_id", lambda: 0),
+        ):
+            keras.distribution.set_distribution(
+                keras.distribution.ModelParallel(
+                    layout_map=_sharded_layout_map(mesh)
+                )
+            )
+            model = _sharded_model(norm=False)
+            keras.distribution.set_distribution(None)
+            with (
+                _no_collectives(),
+                self.assertRaisesRegex(ValueError, "distribution=None"),
+            ):
+                model.fit(_Batches(x, y), verbose=0)
+
     def test_unsharded_layouts_run_no_collective(self):
         mesh = keras.distribution.DeviceMesh(
             (1, 1), ["batch", "model"], keras.distribution.list_devices()
@@ -907,6 +1180,108 @@ class DataParallelTest(testing.TestCase):
             )
 
     @parameterized.named_parameters(("1x2", 1, 2), ("2x2", 2, 2))
+    def test_sharded_training_matches_single_process(self, batch, model):
+        results = self._run_workers(
+            "train", f"{batch}x{model}", num_processes=batch * model
+        )
+        x, y = _data()
+        global_batch = PER_PROCESS_BATCH * batch
+        expected = {}
+        for name, kwargs in _sharded_runs().items():
+            single = _sharded_model(batch == 1, **kwargs)
+            history = single.fit(
+                x,
+                y,
+                batch_size=global_batch,
+                validation_data=(x, y),
+                validation_batch_size=global_batch,
+                epochs=2,
+                shuffle=False,
+                verbose=0,
+            )
+            evaluated = single.evaluate(
+                x, y, batch_size=global_batch, return_dict=True, verbose=0
+            )
+            expected[name] = {
+                "weights": _flat_weights(single),
+                "evaluated": [evaluated[k] for k in sorted(evaluated)],
+                "predicted": single.predict(x, verbose=0),
+                **history.history,
+            }
+        single = _sharded_model(batch == 1)
+        on_batch = [
+            single.train_on_batch(x[:global_batch], y[:global_batch]),
+            single.test_on_batch(x[:global_batch], y[:global_batch]),
+        ]
+        for rank, result in enumerate(results):
+            shard = rank // model
+            for name, values in expected.items():
+                with self.subTest(rank=rank, run=name):
+                    keys = ("weights", "evaluated", "loss", "val_loss", "mae")
+                    for key in keys:
+                        self.assertAllClose(
+                            result[f"{name}_{key}"], values[key], atol=1e-5
+                        )
+                    # Each data shard predicts every `batch`-th batch.
+                    batches = values["predicted"].reshape(
+                        -1, PER_PROCESS_BATCH, 1
+                    )
+                    self.assertAllClose(
+                        result[f"{name}_predicted"],
+                        batches[shard::batch].reshape(-1, 1),
+                        atol=1e-5,
+                    )
+                    self.assertAllClose(
+                        result[f"{name}_called"],
+                        values["predicted"][:PER_PROCESS_BATCH],
+                        atol=1e-5,
+                    )
+                    self.assertAllEqual(
+                        result[f"{name}_tile_shapes"],
+                        result[f"{name}_expected_tile_shapes"],
+                    )
+                    # Every holder of a tile matches the first, at rank % model.
+                    self.assertAllEqual(
+                        result[f"{name}_first_tile"],
+                        results[rank % model][f"{name}_first_tile"],
+                    )
+            self.assertAllClose(*result["restored"])
+            self.assertAllClose(*result["restored_optimizer"])
+            # Adam keeps two sharded slots per sharded trainable variable.
+            trainable, slots = result["adam_sharded_counts"]
+            self.assertGreater(trainable, 0)
+            self.assertEqual(slots, 2 * trainable)
+            self.assertAllClose(result["on_batch"], on_batch, atol=1e-5)
+            self.assertAllClose(
+                result["on_batch_weights"], _flat_weights(single), atol=1e-5
+            )
+            rows = slice(
+                shard * PER_PROCESS_BATCH, (shard + 1) * PER_PROCESS_BATCH
+            )
+            self.assertAllClose(
+                result["predicted_on_batch"],
+                single.predict(x[:global_batch], verbose=0)[rows],
+                atol=1e-5,
+            )
+
+    def test_sharded_state_matches_data_parallel(self):
+        sharded = self._run_workers("state", "2x2", num_processes=4)
+        replicated = self._run_workers("state")
+        for rank, result in enumerate(sharded):
+            for path in (
+                "sequential/norm/moving_mean",
+                "sequential/norm/moving_variance",
+                "sequential/second/kernel",
+            ):
+                self.assertIn(path, result["sharded"])
+            self.assertEmpty(replicated[rank // 2]["sharded"])
+            # The moving statistics are averaged over the data shards.
+            self.assertAllClose(
+                result["weights"], replicated[rank // 2]["weights"], atol=1e-5
+            )
+            self.assertAllEqual(*result["frozen"])
+
+    @parameterized.named_parameters(("1x2", 1, 2), ("2x2", 2, 2))
     def test_sharded_variables(self, batch, model):
         results = self._run_workers(
             "tiles", f"{batch}x{model}", num_processes=batch * model
@@ -968,10 +1343,6 @@ class DataParallelTest(testing.TestCase):
             self.assertAllClose(
                 result["set_weights"], 2 * result["expected_weights"]
             )
-            self.assertLen(result["errors"], 3)
-            for error in result["errors"]:
-                self.assertIn("sharded variables", error)
-                self.assertIn("dense", error)
 
             rows = slice(2 * rank, 2 * rank + 2)
             self.assertAllClose(result["data_parallel_tile"], expected[rows])
