@@ -13,6 +13,8 @@ from keras_mlx.src.ops.core import int_dtype_of_size
 from keras_mlx.src.ops.core import promote_to_float
 from keras_mlx.src.ops.core import scatter_update
 from keras_mlx.src.ops.core import to_mlx_dtype
+from keras_mlx.src.ops.numpy import _convert_non_scalars
+from keras_mlx.src.ops.numpy import _result_dtype
 
 
 def _segment_reduction_fn(data, segment_ids, reduction_method, num_segments):
@@ -647,14 +649,13 @@ def _upper_gamma_fraction(a, x):
 
 
 def gammainc(x1, x2):
-    x1 = convert_to_tensor(x1)
-    x2 = convert_to_tensor(x2)
-    dtype = result_type(x1.dtype, x2.dtype, float)
+    x1, x2 = _convert_non_scalars(x1, x2)
+    dtype = result_type(_result_dtype(x1, x2), float)
     # mlx has no incomplete gamma primitive. Both branches are evaluated for
     # every element because a traced graph cannot take only one of them, and
     # float32 holds the intermediate products either branch needs.
-    a = x1.astype(mx.float32)
-    x = x2.astype(mx.float32)
+    a = convert_to_tensor(x1, mx.float32)
+    x = convert_to_tensor(x2, mx.float32)
     # The branch not taken and x == 0, which is patched below, get inputs the
     # math is finite on, so they cannot put a nan in the gradient.
     safe_x = mx.where(x == 0, 1.0, x)
