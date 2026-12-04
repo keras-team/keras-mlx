@@ -1,16 +1,23 @@
 """Distributed training across processes with `mlx.core.distributed`.
 
-MLX gives each process one device. Variables stay replicated and the trainer
-averages the gradients over all processes. `ModelParallel` runs the same way
+MLX gives each process one device. The trainer averages the gradients of
+replicated variables over all processes. `ModelParallel` runs the same way
 when every mesh axis its layouts name has size 1. Processes that read the
 same data shard then run the same steps.
+
+A variable whose layout shards it holds only this process's tile, and the
+whole value exists only while it is read. Reading it, for example with
+`numpy()`, `get_weights()` or `save()`, gathers the tiles from every process,
+so every process must make the same reads in the same order.
 """
 
 import json
+import math
 import os
 import tempfile
 
 import mlx.core as mx
+import numpy as np
 
 from keras.src.random import seed_generator
 from keras.src.utils import rng_utils
@@ -143,6 +150,99 @@ def process_id():
 def distribute_tensor(tensor, layout):
     """Return `tensor` unchanged, a process keeps its own values."""
     return tensor
+
+
+def get_shard(layout, shape, path):
+    """Return the tile of a variable this process holds, `None` if whole."""
+    mesh = layout.device_mesh
+    sizes = dict(zip(mesh.axis_names, mesh.shape))
+    if all(axis is None or sizes[axis] == 1 for axis in layout.axes):
+        return None
+    received = f"Received: path={path}, shape={shape}, layout={layout}"
+    if len(layout.axes) > len(shape):
+        raise ValueError(
+            "The layout has more axes than the variable has dimensions. "
+            f"{received}"
+        )
+    named = [axis for axis in layout.axes if axis is not None]
+    if len(set(named)) != len(named):
+        raise ValueError(
+            f"A layout can name each device mesh axis only once. {received}"
+        )
+    # Like a jax PartitionSpec, the dimensions past the layout are whole.
+    axes = tuple(layout.axes) + (None,) * (len(shape) - len(layout.axes))
+    for size, axis in zip(shape, axes):
+        if axis is not None and size % sizes[axis]:
+            raise ValueError(
+                "Each sharded dimension must split evenly over its device "
+                f"mesh axis. {received}"
+            )
+    return _Shard(shape, axes, mesh)
+
+
+class _Shard:
+    """The tile of a sharded variable that this process holds."""
+
+    def __init__(self, shape, axes, mesh):
+        # list_devices() names the device of process i "<type>:i".
+        ranks = [int(device.split(":")[-1]) for device in mesh.devices.flat]
+        if sorted(ranks) != list(range(num_processes())):
+            raise ValueError(
+                "The device mesh must have one device per process. "
+                f"Received: devices={mesh.devices.tolist()}, "
+                f"num_processes={num_processes()}"
+            )
+        ranks = np.reshape(ranks, mesh.shape)
+        coords = np.argwhere(ranks == process_id())[0]
+        mesh_axes = [
+            None if axis is None else list(mesh.axis_names).index(axis)
+            for axis in axes
+        ]
+        self.shape = tuple(shape)
+        self.tiles = tuple(1 if i is None else mesh.shape[i] for i in mesh_axes)
+        self.tile_shape = tuple(s // n for s, n in zip(shape, self.tiles))
+        self.slices = tuple(
+            slice(0, size)
+            if i is None
+            else slice(coords[i] * size, (coords[i] + 1) * size)
+            for size, i in zip(self.tile_shape, mesh_axes)
+        )
+        replicated = [i for i in range(ranks.ndim) if i not in mesh_axes]
+        self.replicas = math.prod(mesh.shape[i] for i in replicated)
+        self.owner = all(coords[i] == 0 for i in replicated)
+        self.order = None
+        if self.replicas == 1:
+            # The rank holding each tile, since all_gather stacks by rank.
+            order = np.empty(ranks.size, int)
+            for index in np.ndindex(ranks.shape):
+                tile = [0 if i is None else index[i] for i in mesh_axes]
+                order[np.ravel_multi_index(tile, self.tiles)] = ranks[index]
+            if (order != np.arange(order.size)).any():
+                self.order = mx.array(order)
+
+    def local(self, value):
+        """Return this process's tile of the whole `value`."""
+        # Copy, since a slice keeps the whole buffer alive.
+        return mx.contiguous(value[self.slices])
+
+    def gather(self, tile):
+        """Return the whole value from the tiles of every process."""
+        group = mx.distributed.init()
+        if self.replicas > 1:
+            # all_gather would move every replica of a tile, all_sum moves
+            # two copies of the value. -0.0 keeps the sign of a -0.0 tile.
+            value = mx.full(self.shape, -0.0, tile.dtype)
+            if self.owner:
+                value[self.slices] = tile
+            return all_sum(value, group).astype(tile.dtype)
+        tiles = mx.distributed.all_gather(tile[None], group=group)
+        if self.order is not None:
+            tiles = tiles[self.order]
+        # Pair each tile grid axis with its tile axis, then merge the pairs.
+        tiles = tiles.reshape(*self.tiles, *self.tile_shape)
+        ndim = len(self.shape)
+        axes = [axis for i in range(ndim) for axis in (i, ndim + i)]
+        return tiles.transpose(axes).reshape(self.shape)
 
 
 def _to_backend_mesh(device_mesh):

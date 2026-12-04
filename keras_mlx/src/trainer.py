@@ -11,6 +11,7 @@ from keras.src import optimizers as optimizers_module
 from keras.src import tree
 from keras.src.backend import config
 from keras.src.backend.common.stateless_scope import StatelessScope
+from keras.src.backend.common.symbolic_scope import in_symbolic_scope
 from keras.src.distribution.distribution_lib import DataParallel
 from keras.src.distribution.distribution_lib import ModelParallel
 from keras.src.distribution.distribution_lib import distribution
@@ -431,7 +432,8 @@ class Trainer(BaseTrainer):
 
     def get_metrics_result(self):
         group = _replica_group()
-        if group is None:
+        # Building the metrics needs only shapes, so skip the collective.
+        if group is None or in_symbolic_scope():
             return super().get_metrics_result()
         dist = distribution()
         values = [
@@ -444,6 +446,17 @@ class Trainer(BaseTrainer):
             return super().get_metrics_result()
 
     def _broadcast_weights(self):
+        # Check before any collective, so every process raises the same error.
+        variables = self.variables + self.metrics_variables
+        # Models that were never compiled have no optimizer.
+        if getattr(self, "optimizer", None) is not None:
+            variables += self.optimizer.variables
+        sharded = [v.path for v in variables if v._shard is not None]
+        if sharded:
+            raise NotImplementedError(
+                "`fit()`, `evaluate()` and `predict()` do not support sharded "
+                f"variables on the MLX backend yet. Received: {sharded}"
+            )
         # Start every replica from the weights of process 0, once per model.
         group = _replica_group()
         if group is None or self._weights_broadcast:
@@ -564,27 +577,27 @@ class Trainer(BaseTrainer):
         return compiled_step
 
     def make_train_function(self, force=False):
+        self._broadcast_weights()
         if self.train_function is not None and not force:
             return
-        self._broadcast_weights()
         train_step = self._compile_step(self.train_step)
 
         step_function = self._make_function(train_step)
         self.train_function = step_function
 
     def make_test_function(self, force=False):
+        self._broadcast_weights()
         if self.test_function is not None and not force:
             return
-        self._broadcast_weights()
         test_step = self._compile_step(self.test_step)
 
         step_function = self._make_function(test_step)
         self.test_function = step_function
 
     def make_predict_function(self, force=False):
+        self._broadcast_weights()
         if self.predict_function is not None and not force:
             return
-        self._broadcast_weights()
         predict_step = self._compile_step(self.predict_step)
 
         step_function = self._make_function(
