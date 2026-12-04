@@ -11,7 +11,9 @@ from keras.src import optimizers as optimizers_module
 from keras.src import tree
 from keras.src.backend import config
 from keras.src.backend.common.stateless_scope import StatelessScope
+from keras.src.backend.common.symbolic_scope import in_symbolic_scope
 from keras.src.distribution.distribution_lib import DataParallel
+from keras.src.distribution.distribution_lib import ModelParallel
 from keras.src.distribution.distribution_lib import distribution
 from keras.src.ops.function import Function
 from keras.src.trainers.data_adapters import array_slicing
@@ -28,34 +30,42 @@ from keras_mlx.src.random import tracing_compiled_step
 
 
 def _replica_group():
-    """Return the process group when training data parallel, else `None`."""
+    """Return the process group when training distributed, else `None`."""
     dist = distribution()
     if dist is None:
         return None
-    if not isinstance(dist, DataParallel):
+    if not isinstance(dist, (DataParallel, ModelParallel)):
         raise NotImplementedError(
-            "The MLX backend only supports `keras.distribution.DataParallel`. "
+            "The MLX backend only supports `keras.distribution.DataParallel` "
+            "and `keras.distribution.ModelParallel`. "
             f"Received: distribution={dist}"
         )
-    if dist.num_model_replicas != dist.num_processes:
+    num_devices = dist.device_mesh.devices.size
+    if num_devices != dist.num_processes:
         raise ValueError(
             "The device mesh must have one device per process. "
-            f"Received: {dist.num_model_replicas} devices "
-            f"and {dist.num_processes} processes"
+            f"Received: num_devices={num_devices}, "
+            f"num_processes={dist.num_processes}"
         )
     if dist.num_processes == 1:
         return None
     return mx.distributed.init()
 
 
-def _combine(value, aggregation, group):
-    """Return a metric variable's value combined over the processes."""
+def _combine(value, aggregation, group, dist):
+    """Return a metric variable's value combined over the data shards."""
     if aggregation == "only_first_replica":
         return distribution_lib.broadcast(value, group)
+    num_shards = dist.num_data_shards
+    if num_shards < group.size():
+        # Processes that read the same shard hold the same state, so only
+        # the first adds it. `where` keeps the graph the same on all.
+        first = group.rank() == dist.data_shard_id * group.size() // num_shards
+        value = mx.where(first, value, mx.zeros_like(value))
     # Most metric state is a sum over samples. "none" is summed too.
     total = distribution_lib.all_sum(value, group)
     if aggregation == "mean":
-        total = total / group.size()
+        total = total / num_shards
     # The cast makes a bool the OR of the processes.
     return total.astype(value.dtype)
 
@@ -422,10 +432,12 @@ class Trainer(BaseTrainer):
 
     def get_metrics_result(self):
         group = _replica_group()
-        if group is None:
+        # Building the metrics needs only shapes, so skip the collective.
+        if group is None or in_symbolic_scope():
             return super().get_metrics_result()
+        dist = distribution()
         values = [
-            _combine(v.value, v.aggregation, group)
+            _combine(v.value, v.aggregation, group, dist)
             for v in self.metrics_variables
         ]
         with StatelessScope(
@@ -434,6 +446,17 @@ class Trainer(BaseTrainer):
             return super().get_metrics_result()
 
     def _broadcast_weights(self):
+        # Check before any collective, so every process raises the same error.
+        variables = self.variables + self.metrics_variables
+        # Models that were never compiled have no optimizer.
+        if getattr(self, "optimizer", None) is not None:
+            variables += self.optimizer.variables
+        sharded = [v.path for v in variables if v._shard is not None]
+        if sharded:
+            raise NotImplementedError(
+                "`fit()`, `evaluate()` and `predict()` do not support sharded "
+                f"variables on the MLX backend yet. Received: {sharded}"
+            )
         # Start every replica from the weights of process 0, once per model.
         group = _replica_group()
         if group is None or self._weights_broadcast:
@@ -554,27 +577,27 @@ class Trainer(BaseTrainer):
         return compiled_step
 
     def make_train_function(self, force=False):
+        self._broadcast_weights()
         if self.train_function is not None and not force:
             return
-        self._broadcast_weights()
         train_step = self._compile_step(self.train_step)
 
         step_function = self._make_function(train_step)
         self.train_function = step_function
 
     def make_test_function(self, force=False):
+        self._broadcast_weights()
         if self.test_function is not None and not force:
             return
-        self._broadcast_weights()
         test_step = self._compile_step(self.test_step)
 
         step_function = self._make_function(test_step)
         self.test_function = step_function
 
     def make_predict_function(self, force=False):
+        self._broadcast_weights()
         if self.predict_function is not None and not force:
             return
-        self._broadcast_weights()
         predict_step = self._compile_step(self.predict_step)
 
         step_function = self._make_function(
