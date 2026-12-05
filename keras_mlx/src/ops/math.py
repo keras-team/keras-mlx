@@ -560,8 +560,23 @@ _LANCZOS_COEFFICIENTS = (
     1.5056327351493116e-7,
 )
 # A traced graph cannot stop once terms stop moving the sum as Numerical Recipes
-# does, so use a fixed count. 200 holds float32 accuracy for large a near x.
+# does, so use a fixed count. 200 holds float32 accuracy up to a of about 1000.
 _GAMMAINC_ITERATIONS = 200
+# From this a on, the uniform expansion near x == a is more accurate in
+# float32 than the iterations.
+_GAMMAINC_EXPANSION_MIN_A = 128.0
+# The relative distance of x from a that the series in the expansion cover.
+_GAMMAINC_EXPANSION_WIDTH = 0.3
+# The order 0 and order 1 terms of the expansion as series in eta.
+_GAMMAINC_EXPANSION_C0 = (
+    -1 / 3,
+    1 / 12,
+    -2 / 135,
+    1 / 864,
+    1 / 2835,
+    -139 / 777600,
+)
+_GAMMAINC_EXPANSION_C1 = (-1 / 540, -1 / 288)
 # Where the Stirling series takes over from the direct difference below.
 _STIRLING_THRESHOLD = 8.0
 
@@ -632,7 +647,8 @@ def _upper_gamma_fraction(a, x):
     # incomplete gamma, which takes over once x reaches a + 1. The guards keep
     # a denominator from collapsing to zero mid iteration.
     tiny = 1e-30
-    b = x + 1.0 - a
+    # In this order b stays nonzero when a + 1 rounds to a.
+    b = (x - a) + 1.0
     c = mx.zeros_like(b) + 1.0 / tiny
     d = 1.0 / b
     h = d
@@ -648,28 +664,63 @@ def _upper_gamma_fraction(a, x):
     return h
 
 
+def _gammainc_expansion(a, x):
+    # Temme's uniform expansion, the first two orders in 1 / a. The series
+    # in mu and eta replace closed forms that cancel in float32 near x == a.
+    mu = (x - a) / a
+    # (mu - log1p(mu)) / mu ** 2 as a series in mu.
+    g = mx.zeros_like(mu)
+    for k in reversed(range(14)):
+        g = (-1.0) ** k / (k + 2) + mu * g
+    eta = mu * mx.sqrt(2.0 * g)
+    c0 = mx.zeros_like(eta)
+    for coefficient in reversed(_GAMMAINC_EXPANSION_C0):
+        c0 = coefficient + eta * c0
+    c1 = mx.zeros_like(eta)
+    for coefficient in reversed(_GAMMAINC_EXPANSION_C1):
+        c1 = coefficient + eta * c1
+    tail = mx.exp(-a * mu * mu * g) / mx.sqrt(2.0 * python_math.pi * a)
+    return 0.5 * erfc(-mu * mx.sqrt(a * g)) - tail * (c0 + c1 / a)
+
+
 def gammainc(x1, x2):
     x1, x2 = _convert_non_scalars(x1, x2)
     dtype = result_type(_result_dtype(x1, x2), float)
-    # mlx has no incomplete gamma primitive. Both branches are evaluated for
+    # mlx has no incomplete gamma primitive. All branches are evaluated for
     # every element because a traced graph cannot take only one of them, and
-    # float32 holds the intermediate products either branch needs.
+    # float32 holds the intermediate products each branch needs.
     a = convert_to_tensor(x1, mx.float32)
     x = convert_to_tensor(x2, mx.float32)
-    # The branch not taken and x == 0, which is patched below, get inputs the
-    # math is finite on, so they cannot put a nan in the gradient.
-    safe_x = mx.where(x == 0, 1.0, x)
-    prefactor = mx.exp(_log_gamma_prefactor(a, safe_x))
-    use_series = safe_x < a + 1.0
+    # The branches not taken and the edges patched below get inputs the math
+    # is finite on, so they cannot put a nan in the gradient.
+    finite_a = mx.where(mx.isinf(a), 1.0, a)
+    finite_x = mx.where((x == 0) | mx.isinf(x), 1.0, x)
+    use_expansion = (finite_a >= _GAMMAINC_EXPANSION_MIN_A) & (
+        mx.abs(finite_x - finite_a) <= _GAMMAINC_EXPANSION_WIDTH * finite_a
+    )
+    # Only x is replaced, so a scalar a is not broadcast in the iterations.
+    safe_a = finite_a
+    safe_x = mx.where(use_expansion, finite_a, finite_x)
+    prefactor = mx.exp(_log_gamma_prefactor(safe_a, safe_x))
+    use_series = safe_x < safe_a + 1.0
     # 1. Below a + 1 the series gives the lower tail directly.
     series_x = mx.where(use_series, safe_x, 0.0)
-    series = _lower_gamma_series(a, series_x) * prefactor
+    series = _lower_gamma_series(safe_a, series_x) * prefactor
     # 2. At or above it the fraction gives the upper tail, so take the
     # complement.
-    fraction_x = mx.where(use_series, a + 1.0, safe_x)
+    fraction_x = mx.where(use_series, safe_a + 1.0, safe_x)
     # The prefactor divides by gamma(a + 1), so multiply the fraction by a.
-    fraction = 1.0 - _upper_gamma_fraction(a, fraction_x) * a * prefactor
+    fraction = (
+        1.0 - _upper_gamma_fraction(safe_a, fraction_x) * safe_a * prefactor
+    )
     out = mx.where(use_series, series, fraction)
+    # 3. For large a near x the fixed iteration count is too short, so use
+    # the expansion there.
+    expansion = _gammainc_expansion(
+        mx.where(use_expansion, finite_a, _GAMMAINC_EXPANSION_MIN_A),
+        mx.where(use_expansion, finite_x, _GAMMAINC_EXPANSION_MIN_A),
+    )
+    out = mx.where(use_expansion, expansion, out)
     # The logarithm above is not finite at the edges of the domain. Later
     # patches take precedence, and the invalid inputs come last.
     out = mx.where(mx.isinf(x) & (a > 0), 1.0, out)
