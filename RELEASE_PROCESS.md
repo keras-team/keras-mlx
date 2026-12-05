@@ -58,6 +58,28 @@ Confirm `keras_mlx/src/version.py` is `"X.Y.0.dev0"` and `pyproject.toml` has
    KERAS_BACKEND=mlx python -c "import keras, keras_mlx; print(keras.__version__, keras_mlx.__version__)"
    ```
 
+   On Apple Silicon, also run the Keras test suite and
+   `keras-mlx/integration_tests` (using `rX.Y` checkouts of `keras` and
+   `keras-mlx`) against the installed `keras-mlx` PyPI wheel on Metal. Install
+   the macOS test dependencies first (per `.github/workflows/actions.yml`:
+   `keras/requirements-common.txt` and `keras-mlx/requirements.txt`), then
+   install `"keras[mlx]==X.Y.0.dev0"` so the published wheels override any
+   `keras` pulled in by `requirements.txt` (do not editable-install
+   `keras-mlx`). During `pytest keras`, `cd keras` shadows the installed `keras`
+   wheel with the `rX.Y` checkout while `keras_mlx` still loads from
+   `site-packages`; `pytest ../keras-mlx/integration_tests` exercises both
+   installed wheels (note that `keras/conftest.py` does not load
+   `excluded_tests.txt` for an installed wheel, so failures matching
+   `excluded_tests.txt` are expected unless deselected):
+
+   ```shell
+   pip install -r keras/requirements-common.txt -r keras-mlx/requirements.txt
+   pip install "keras[mlx]==X.Y.0.dev0"
+   cd keras
+   KERAS_BACKEND=mlx pytest keras --ignore=keras/src/applications
+   KERAS_BACKEND=mlx pytest ../keras-mlx/integration_tests
+   ```
+
 4. If fixes are needed, land them on `main` first, cherry-pick into `rX.Y` via
    a PR, bump `version.py` to `X.Y.0.dev1`, and publish `vX.Y.0.dev1`.
 
@@ -77,9 +99,15 @@ Confirm `keras_mlx/src/version.py` is `"X.Y.0.dev0"` and `pyproject.toml` has
    - **Set as the latest release:** checked
 4. Wait for `Publish to PyPI` to succeed, then verify `pip install "keras[mlx]"`
    in a fresh environment resolves both `keras` and `keras-mlx` to `X.Y.0`.
+   Note that `README.md` is rendered as the PyPI project page, so any README
+   changes only appear on PyPI once they are included on `rX.Y` and published
+   in a release.
 
 ### 4. Bump `main` to `X.(Y+1).0.dev0`
 
+Bump `main` at the same time as `keras` `master` so `keras-mlx-nightly`'s
+`keras-nightly~=...` dependency resolves against the new `X.(Y+1)`
+`keras-nightly` builds instead of staying pinned to the previous `X.Y` series.
 Open **one atomic PR** targeting **`main`** updating **both** files:
 
 - `keras_mlx/src/version.py`: `__version__ = "X.(Y+1).0.dev0"`
