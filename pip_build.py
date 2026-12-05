@@ -55,30 +55,30 @@ def read_version(version_path):
 
 def _rewrite_nightly_pyproject(build_path, pkg_name):
     """Switch package name and `keras` dependency to nightly variants."""
+    import tomlkit
+
     nightly_name = f"{pkg_name}-nightly"
     pyproj_path = build_path / "pyproject.toml"
-    pyproj_str = pyproj_path.read_text()
+    doc = tomlkit.parse(pyproj_path.read_text())
 
-    pyproj_str, name_subs = re.subn(
-        rf'^name\s*=\s*"{re.escape(pkg_name)}"',
-        f'name = "{nightly_name}"',
-        pyproj_str,
-        flags=re.MULTILINE,
-    )
-    if name_subs != 1:
+    project = doc.get("project")
+    if not project or project.get("name") != pkg_name:
         raise ValueError(f"Could not rewrite package name for {pkg_name}")
+    project["name"] = nightly_name
 
-    pyproj_str, dep_subs = re.subn(
-        r'^([ \t]+)(["\'])keras(?![A-Za-z0-9._-])'
-        r"((?:(?!\2).)*)\2,([ \t]*(?:#.*)?)$",
-        r"\1\2keras-nightly\3\2,\4",
-        pyproj_str,
-        flags=re.MULTILINE,
-    )
+    deps = project.get("dependencies", [])
+    dep_subs = 0
+    for i, dep in enumerate(deps):
+        new_dep, count = re.subn(
+            r"^keras(?![A-Za-z0-9._-])", "keras-nightly", dep
+        )
+        if count:
+            deps[i] = new_dep
+            dep_subs += count
     if dep_subs != 1:
         raise ValueError("Could not rewrite `keras` dependency for nightly")
 
-    pyproj_path.write_text(pyproj_str)
+    pyproj_path.write_text(tomlkit.dumps(doc))
     return nightly_name
 
 
