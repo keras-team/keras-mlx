@@ -16,6 +16,10 @@ on:
         value: ${{ jobs.run_linux_tests.outputs.failed-tests }}
       macos-failed-tests:
         value: ${{ jobs.run_macos_tests.outputs.failed-tests }}
+      keras-hub-sha:
+        value: ${{ jobs.run_keras_hub_tests.outputs.keras-hub-sha }}
+      keras-hub-failed-tests:
+        value: ${{ jobs.run_keras_hub_tests.outputs.failed-tests }}
 
 permissions:
   contents: read
@@ -124,15 +128,7 @@ jobs:
       - name: Collect failed tests
         id: summary
         if: always()
-        run: |
-          failed=$(grep -E '^(FAILED|ERROR) ' "$RUNNER_TEMP/pytest.log" 2>/dev/null | sed -E 's/ - .*$//' || true)
-          count=$(printf '%s' "$failed" | grep -c . || true)
-          {
-            echo "failed<<EOF_FAILED"
-            printf '%s\n' "$failed" | head -n 30
-            if [ "$count" -gt 30 ]; then echo "... and $((count - 30)) more"; fi
-            echo "EOF_FAILED"
-          } >> "$GITHUB_OUTPUT"
+        run: bash keras-mlx/.github/workflows/scripts/failed_tests.sh "$RUNNER_TEMP/pytest.log" >> "$GITHUB_OUTPUT"
 
   run_macos_tests:
     # macos-latest is Apple silicon, so this is the only leg that runs Metal.
@@ -215,15 +211,91 @@ jobs:
       - name: Collect failed tests
         id: summary
         if: always()
+        run: bash keras-mlx/.github/workflows/scripts/failed_tests.sh "$RUNNER_TEMP/pytest.log" >> "$GITHUB_OUTPUT"
+
+  run_keras_hub_tests:
+    # keras-hub skips every test that keras_hub_tests_whitelist.txt does not
+    # list, so this only runs the tests known to pass on mlx.
+    name: Run keras-hub tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      keras-hub-sha: ${{ steps.keras_hub.outputs.sha }}
+      failed-tests: ${{ steps.summary.outputs.failed }}
+
+    env:
+      KERAS_BACKEND: mlx
+
+    steps:
+      - name: Checkout keras-mlx ${{ github.ref }}
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: keras-mlx
+          persist-credentials: false
+
+      - name: Checkout keras
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: keras-team/keras
+          ref: master
+          path: keras
+          persist-credentials: false
+
+      - name: Checkout keras-hub
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: keras-team/keras-hub
+          ref: master
+          path: keras-hub
+          persist-credentials: false
+
+      - name: Record keras-hub commit
+        id: keras_hub
+        run: echo "sha=$(git -C keras-hub rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
         run: |
-          failed=$(grep -E '^(FAILED|ERROR) ' "$RUNNER_TEMP/pytest.log" 2>/dev/null | sed -E 's/ - .*$//' || true)
-          count=$(printf '%s' "$failed" | grep -c . || true)
-          {
-            echo "failed<<EOF_FAILED"
-            printf '%s\n' "$failed" | head -n 30
-            if [ "$count" -gt 30 ]; then echo "... and $((count - 30)) more"; fi
-            echo "EOF_FAILED"
-          } >> "$GITHUB_OUTPUT"
+          pip install -r keras-mlx/requirements.txt
+          pip install -r keras-hub/requirements.txt
+          pip uninstall -y keras
+          pip install -e keras
+          pip install --no-deps -e keras-mlx
+          pip install --no-deps -e keras-hub
+
+      - name: Verify installation
+        working-directory: ./keras-hub
+        # conftest.py reads the whitelist next to the keras_mlx it imports.
+        run: python -c "import os, keras, keras_mlx; assert keras.backend.backend() == 'mlx'; assert keras_mlx.__file__.startswith(os.path.join(os.environ['GITHUB_WORKSPACE'], 'keras-mlx', '')), keras_mlx.__file__; print(keras_mlx.__version__)"
+
+      - name: Run Tests
+        working-directory: ./keras-hub
+        run: |
+          set -o pipefail
+          pytest keras_hub -n auto --dist loadfile | tee "$RUNNER_TEMP/pytest.log"
+
+      - name: Run the keras-hub integration tests
+        working-directory: ./keras-hub/integration_tests
+        run: |
+          set -o pipefail
+          pytest . -k "not NoTensorflow" | tee -a "$RUNNER_TEMP/pytest.log"
+
+      - name: Run the keras-hub no tensorflow test
+        working-directory: ./keras-hub/integration_tests
+        # tensorflow-text pulls in tensorflow next to tensorflow-cpu, drop all three.
+        run: |
+          set -o pipefail
+          pip uninstall -y tensorflow-text tensorflow tensorflow-cpu
+          pytest . -k "NoTensorflow" | tee -a "$RUNNER_TEMP/pytest.log"
+
+      - name: Collect failed tests
+        id: summary
+        if: always()
+        run: bash keras-mlx/.github/workflows/scripts/failed_tests.sh "$RUNNER_TEMP/pytest.log" >> "$GITHUB_OUTPUT"
 
   format:
     name: Check the code format

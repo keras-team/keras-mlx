@@ -34,6 +34,8 @@ jobs:
           MACOS_SHA: ${{ needs.tests.outputs.macos-keras-sha }}
           LINUX_FAILED: ${{ needs.tests.outputs.linux-failed-tests }}
           MACOS_FAILED: ${{ needs.tests.outputs.macos-failed-tests }}
+          KERAS_HUB_SHA: ${{ needs.tests.outputs.keras-hub-sha }}
+          KERAS_HUB_FAILED: ${{ needs.tests.outputs.keras-hub-failed-tests }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ "$RESULT" = "cancelled" ]; then
@@ -42,25 +44,27 @@ jobs:
             status="failed"
           fi
           commit_url() {
-            if [ -n "$1" ]; then
-              echo "https://github.com/keras-team/keras/commit/$1"
+            if [ -n "$2" ]; then
+              echo "https://github.com/keras-team/$1/commit/$2"
             else
               echo "unknown"
             fi
           }
           # Each job checks out master on its own, so they can differ.
           if [ "$LINUX_SHA" = "$MACOS_SHA" ]; then
-            keras="Keras commit: $(commit_url "$LINUX_SHA")"
+            keras="Keras commit: $(commit_url keras "$LINUX_SHA")"
           else
-            keras="Keras commit: linux $(commit_url "$LINUX_SHA"), macos $(commit_url "$MACOS_SHA")"
+            keras="Keras commit: linux $(commit_url keras "$LINUX_SHA"), macos $(commit_url keras "$MACOS_SHA")"
           fi
           failed_tests=$(
             if [ -n "$LINUX_FAILED" ]; then printf '%s\n' "$LINUX_FAILED" | sed 's/^/linux /'; fi
             if [ -n "$MACOS_FAILED" ]; then printf '%s\n' "$MACOS_FAILED" | sed 's/^/macos /'; fi
+            if [ -n "$KERAS_HUB_FAILED" ]; then printf '%s\n' "$KERAS_HUB_FAILED" | sed 's/^/keras-hub /'; fi
           )
           {
             echo "Run: $RUN_URL"
             echo "$keras"
+            echo "KerasHub commit: $(commit_url keras-hub "$KERAS_HUB_SHA")"
             echo
             if [ -n "$failed_tests" ]; then
               echo "Failing tests:"
@@ -73,7 +77,7 @@ jobs:
           } > details.md
 
           gh label create ci-nightly --color B60205 \
-            --description "Nightly CI against Keras master is failing" --force
+            --description "Nightly CI against Keras and KerasHub master is failing" --force
           issue=$(gh issue list --label ci-nightly --state open \
             --json number --jq '.[0].number')
           if [ -n "$issue" ]; then
@@ -88,14 +92,14 @@ jobs:
             gh issue comment "$issue" --body-file comment.md
           else
             {
-              echo "The nightly run against Keras master $status."
+              echo "The nightly run against Keras and KerasHub master $status."
               echo
               cat details.md
               echo
               echo "This issue closes itself when the nightly passes again."
             } > issue.md
             gh issue create --label ci-nightly \
-              --title "Nightly CI against Keras master is failing" \
+              --title "Nightly CI against Keras and KerasHub master is failing" \
               --body-file issue.md
           fi
 
