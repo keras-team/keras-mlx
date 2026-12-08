@@ -1,0 +1,713 @@
+# keras-hub tests that pass on the MLX backend. keras-hub's conftest.py skips
+# every other test. Each line is a directory, a file or a test node id.
+#
+# Why tests are left out:
+# - float8: run_backbone_test also runs run_quantization_test with float8,
+#   which mlx lacks.
+# - bool: mlx has no boolean mask indexing.
+# - roformer: RoFormerV2 indexes a tensor with a list of slices, only its jax
+#   branch avoids that.
+# - export: the HF exporter saves transposed views in buffer order, the numpy
+#   backend fails too.
+# - grain: keras-hub's Grain device lookup has no mlx branch.
+# - moonshine: off by 3e-6 from tf on the Linux CPU build.
+# - slow: takes minutes on the Linux CPU wheel, where mlx convolutions are
+#   slow.
+#
+# Files left out whole:
+# - float8:
+#     models/bart/bart_backbone_test.py
+#     models/bert/bert_backbone_test.py
+#     models/bloom/bloom_backbone_test.py
+#     models/clip/clip_backbone_test.py
+#     models/d_fine/d_fine_backbone_test.py
+#     models/deberta_v3/deberta_v3_backbone_test.py
+#     models/depth_anything/depth_anything_backbone_test.py
+#     models/dinov2/dinov2_backbone_test.py
+#     models/distil_bert/distil_bert_backbone_test.py
+#     models/edrec/edrec_backbone_test.py
+#     models/electra/electra_backbone_test.py
+#     models/esm/esm_backbone_test.py
+#     models/f_net/f_net_backbone_test.py
+#     models/falcon/falcon_backbone_test.py
+#     models/gpt2/gpt2_backbone_test.py
+#     models/metaclip_2/metaclip_2_backbone_test.py
+#     models/opt/opt_backbone_test.py
+#     models/pali_gemma/pali_gemma_backbone_test.py
+#     models/phi3/phi3_backbone_test.py
+#     models/roberta/roberta_backbone_test.py
+#     models/rwkv7/rwkv7_backbone_test.py
+#     models/sam3/sam3_pc_backbone_test.py
+#     models/siglip/siglip_backbone_test.py
+#     models/t5/t5_backbone_test.py
+#     models/t5gemma/t5gemma_backbone_test.py
+#     models/t5gemma2/t5gemma2_backbone_test.py
+#     models/xlm_roberta/xlm_roberta_backbone_test.py
+#     models/xlnet/xlnet_backbone_test.py
+# - bool:
+#     models/d_fine/d_fine_utils_test.py
+# - roformer:
+#     models/roformer_v2/roformer_v2_backbone_test.py
+#     models/roformer_v2/roformer_v2_masked_lm_test.py
+#     models/roformer_v2/roformer_v2_text_classifier_test.py
+# - export:
+#     utils/transformers/export/llama3_test.py
+#     utils/transformers/export/qwen3_5_test.py
+#     utils/transformers/export/qwen_test.py
+# - slow:
+#     models/basnet/basnet_backbone_test.py
+#     models/basnet/basnet_test.py
+#     models/densenet/densenet_image_classifier_test.py
+#     models/retinanet/retinanet_object_detector_test.py
+#
+# Files listed test by test have a comment naming the tests they leave out.
+integration_tests/basic_usage_test.py
+integration_tests/import_test.py
+integration_tests/no_tensorflow_test.py
+keras_hub/src/layers/modeling/alibi_bias_test.py
+keras_hub/src/layers/modeling/anchor_generator_test.py
+keras_hub/src/layers/modeling/box_matcher_test.py
+keras_hub/src/layers/modeling/cached_multi_head_attention_test.py
+keras_hub/src/layers/modeling/f_net_encoder_test.py
+keras_hub/src/layers/modeling/masked_lm_head_test.py
+keras_hub/src/layers/modeling/multimodal_rotary_embedding_test.py
+keras_hub/src/layers/modeling/non_max_supression_test.py
+keras_hub/src/layers/modeling/position_embedding_test.py
+keras_hub/src/layers/modeling/rotary_embedding_test.py
+keras_hub/src/layers/modeling/sine_position_encoding_test.py
+keras_hub/src/layers/modeling/token_and_position_embedding_test.py
+keras_hub/src/layers/modeling/transformer_decoder_test.py
+keras_hub/src/layers/modeling/transformer_encoder_test.py
+keras_hub/src/layers/modeling/transformer_layer_utils_test.py
+keras_hub/src/layers/preprocessing/audio_converter_test.py
+keras_hub/src/layers/preprocessing/image_converter_test.py
+keras_hub/src/layers/preprocessing/masked_lm_mask_generator_test.py
+keras_hub/src/layers/preprocessing/multi_segment_packer_test.py
+# Left out, grain: test_grain_runs_on_cpu
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_dict_element
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_disallow_python_workflow
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_grain_map_over_tuple_elements
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_long_tuple_and_list_not_unpacked
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_python_workflow_is_the_default
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_string_element
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_tf_libs_checked_on_first_tf_workflow_use
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_tf_workflow_inside_tf_function
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_tuple_of_features_x_with_explicit_labels
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_tuple_of_features_x_without_labels_signature
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_x_y_sample_weight_tuple
+keras_hub/src/layers/preprocessing/preprocessing_layer_test.py::PreprocessingLayerTest::test_x_y_tuple
+keras_hub/src/layers/preprocessing/random_deletion_test.py
+keras_hub/src/layers/preprocessing/random_swap_test.py
+keras_hub/src/layers/preprocessing/start_end_packer_test.py
+keras_hub/src/metrics/bleu_test.py
+keras_hub/src/metrics/edit_distance_test.py
+keras_hub/src/metrics/perplexity_test.py
+keras_hub/src/metrics/rouge_l_test.py
+keras_hub/src/metrics/rouge_n_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/albert/albert_backbone_test.py::AlbertBackboneTest::test_error_for_invalid_num_groups
+keras_hub/src/models/albert/albert_masked_lm_preprocessor_test.py
+keras_hub/src/models/albert/albert_masked_lm_test.py
+keras_hub/src/models/albert/albert_text_classifier_preprocessor_test.py
+keras_hub/src/models/albert/albert_text_classifier_test.py
+keras_hub/src/models/albert/albert_tokenizer_test.py
+keras_hub/src/models/audio_to_text_preprocessor_test.py
+keras_hub/src/models/backbone_test.py
+keras_hub/src/models/bart/bart_seq_2_seq_lm_preprocessor_test.py
+keras_hub/src/models/bart/bart_seq_2_seq_lm_test.py
+keras_hub/src/models/bart/bart_tokenizer_test.py
+keras_hub/src/models/bert/bert_masked_lm_preprocessor_test.py
+keras_hub/src/models/bert/bert_masked_lm_test.py
+keras_hub/src/models/bert/bert_text_classifier_preprocessor_test.py
+keras_hub/src/models/bert/bert_text_classifier_test.py
+keras_hub/src/models/bert/bert_text_embedder_test.py
+keras_hub/src/models/bert/bert_tokenizer_test.py
+keras_hub/src/models/blip2/blip2_backbone_test.py
+keras_hub/src/models/blip2/blip2_causal_lm_preprocessor_test.py
+keras_hub/src/models/blip2/blip2_causal_lm_test.py
+keras_hub/src/models/blip2/blip2_custom_opt_test.py
+keras_hub/src/models/blip2/blip2_flan_t5_lm_test.py
+keras_hub/src/models/blip2/blip2_flan_t5_tokenizer_test.py
+keras_hub/src/models/blip2/blip2_image_converter_test.py
+keras_hub/src/models/blip2/blip2_opt_tokenizer_test.py
+keras_hub/src/models/blip2/blip2_qformer_test.py
+keras_hub/src/models/blip2/blip2_seq_2_seq_lm_test.py
+keras_hub/src/models/blip2/blip2_vision_encoder_test.py
+keras_hub/src/models/block_diffusion_lm_preprocessor_test.py
+keras_hub/src/models/bloom/bloom_causal_lm_preprocessor_test.py
+keras_hub/src/models/bloom/bloom_causal_lm_test.py
+keras_hub/src/models/bloom/bloom_tokenizer_test.py
+keras_hub/src/models/causal_lm_preprocessor_test.py
+keras_hub/src/models/clip/clip_preprocessor_test.py
+keras_hub/src/models/clip/clip_tokenizer_test.py
+keras_hub/src/models/cspnet/cspnet_backbone_test.py
+keras_hub/src/models/cspnet/cspnet_image_classifier_test.py
+keras_hub/src/models/d_fine/d_fine_object_detector_test.py
+keras_hub/src/models/deberta_v3/deberta_v3_masked_lm_preprocessor_test.py
+keras_hub/src/models/deberta_v3/deberta_v3_masked_lm_test.py
+keras_hub/src/models/deberta_v3/deberta_v3_text_classifier_preprocessor_test.py
+keras_hub/src/models/deberta_v3/deberta_v3_text_classifier_test.py
+keras_hub/src/models/deberta_v3/deberta_v3_tokenizer_test.py
+keras_hub/src/models/deeplab_v3/deeplab_v3_backbone_test.py
+keras_hub/src/models/deeplab_v3/deeplab_v3_segmenter_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/deit/deit_backbone_test.py::DeiTBackboneTest::test_data_format_is_serialized
+keras_hub/src/models/deit/deit_image_classifier_test.py
+keras_hub/src/models/densenet/densenet_backbone_test.py
+keras_hub/src/models/depth_anything/depth_anything_depth_estimator_test.py
+keras_hub/src/models/diffusion_gemma/diffusion_gemma_backbone_test.py
+keras_hub/src/models/diffusion_gemma/diffusion_gemma_block_diffusion_lm_preprocessor_test.py
+keras_hub/src/models/diffusion_gemma/diffusion_gemma_block_diffusion_lm_test.py
+keras_hub/src/models/diffusion_gemma/diffusion_gemma_layers_test.py
+keras_hub/src/models/diffusion_gemma/diffusion_gemma_transformer_layer_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/dinov3/dinov3_backbone_test.py::DINOV3BackboneTest::test_data_format_is_serialized
+keras_hub/src/models/distil_bert/distil_bert_masked_lm_preprocessor_test.py
+keras_hub/src/models/distil_bert/distil_bert_masked_lm_test.py
+keras_hub/src/models/distil_bert/distil_bert_text_classifier_preprocessor_test.py
+keras_hub/src/models/distil_bert/distil_bert_text_classifier_test.py
+keras_hub/src/models/distil_bert/distil_bert_tokenizer_test.py
+keras_hub/src/models/edrec/edrec_seq2seq_lm_test.py
+keras_hub/src/models/efficientnet/cba_test.py
+keras_hub/src/models/efficientnet/efficientnet_backbone_test.py
+keras_hub/src/models/efficientnet/efficientnet_image_classifier_test.py
+keras_hub/src/models/efficientnet/fusedmbconv_test.py
+keras_hub/src/models/efficientnet/mbconv_test.py
+keras_hub/src/models/electra/electra_tokenizer_test.py
+keras_hub/src/models/embedding_gemma2/embedding_gemma2_audio_converter_test.py
+keras_hub/src/models/embedding_gemma2/embedding_gemma2_backbone_test.py
+keras_hub/src/models/embedding_gemma2/embedding_gemma2_encoder_block_test.py
+keras_hub/src/models/embedding_gemma2/embedding_gemma2_image_converter_test.py
+keras_hub/src/models/embedding_gemma2/embedding_gemma2_lora_test.py
+keras_hub/src/models/embedding_gemma2/embedding_gemma2_text_embedder_preprocessor_test.py
+keras_hub/src/models/embedding_gemma2/embedding_gemma2_text_embedder_test.py
+keras_hub/src/models/embedding_gemma2/embedding_gemma2_tokenizer_test.py
+keras_hub/src/models/embedding_gemma2/embedding_gemma2_video_converter_test.py
+keras_hub/src/models/esm/esm_classifier_preprocessor_test.py
+keras_hub/src/models/esm/esm_classifier_test.py
+keras_hub/src/models/esm/esm_masked_plm_preprocessor_test.py
+keras_hub/src/models/esm/esm_masked_plm_test.py
+keras_hub/src/models/esm/esm_tokenizer_test.py
+keras_hub/src/models/f_net/f_net_masked_lm_preprocessor_test.py
+keras_hub/src/models/f_net/f_net_masked_lm_test.py
+keras_hub/src/models/f_net/f_net_text_classifier_preprocessor_test.py
+keras_hub/src/models/f_net/f_net_text_classifier_test.py
+keras_hub/src/models/f_net/f_net_tokenizer_test.py
+keras_hub/src/models/falcon/falcon_causal_lm_preprocessor_test.py
+keras_hub/src/models/falcon/falcon_causal_lm_test.py
+keras_hub/src/models/falcon/falcon_tokenizer_test.py
+keras_hub/src/models/flux/flux_backbone_test.py
+keras_hub/src/models/flux/flux_text_to_image_preprocessor_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/gemma/gemma_backbone_test.py::Gemma2BackboneTest::test_sliding_window
+keras_hub/src/models/gemma/gemma_backbone_test.py::GemmaBackboneTest::test_architecture_characteristics
+keras_hub/src/models/gemma/gemma_causal_lm_preprocessor_test.py
+keras_hub/src/models/gemma/gemma_causal_lm_test.py
+keras_hub/src/models/gemma/gemma_lora_test.py
+keras_hub/src/models/gemma/gemma_tokenizer_test.py
+# Left out, float8: test_embedding_model
+keras_hub/src/models/gemma3/gemma3_backbone_test.py::Gemma3BackboneTest::test_architecture_characteristics_text_and_vision
+keras_hub/src/models/gemma3/gemma3_backbone_test.py::Gemma3BackboneTest::test_architecture_characteristics_text_only
+keras_hub/src/models/gemma3/gemma3_backbone_test.py::Gemma3BackboneTest::test_backbone_basics_text_and_vision
+keras_hub/src/models/gemma3/gemma3_backbone_test.py::Gemma3BackboneTest::test_backbone_basics_text_only
+keras_hub/src/models/gemma3/gemma3_backbone_test.py::Gemma3BackboneTest::test_backbone_interleaved_attention
+keras_hub/src/models/gemma3/gemma3_backbone_test.py::Gemma3BackboneTest::test_saved_model_text_and_vision
+keras_hub/src/models/gemma3/gemma3_backbone_test.py::Gemma3BackboneTest::test_saved_model_text_only
+keras_hub/src/models/gemma3/gemma3_causal_lm_preprocessor_test.py
+keras_hub/src/models/gemma3/gemma3_causal_lm_test.py
+keras_hub/src/models/gemma3/gemma3_decoder_block_test.py
+keras_hub/src/models/gemma3/gemma3_layers_test.py
+keras_hub/src/models/gemma3/gemma3_lora_test.py
+keras_hub/src/models/gemma3/gemma3_text_embedder_preprocessor_test.py
+keras_hub/src/models/gemma3/gemma3_text_embedder_test.py
+keras_hub/src/models/gemma3/gemma3_tokenizer_test.py
+keras_hub/src/models/gemma3/gemma3_vision_encoder_test.py
+keras_hub/src/models/gemma3n/gemma3n_audio_converter_test.py
+# Left out, float8: test_backbone_basics_multimodal,
+#   test_backbone_basics_text_only
+keras_hub/src/models/gemma3n/gemma3n_backbone_test.py::Gemma3nBackboneTest::test_architecture_characteristics_multimodal
+keras_hub/src/models/gemma3n/gemma3n_backbone_test.py::Gemma3nBackboneTest::test_architecture_characteristics_text_only
+keras_hub/src/models/gemma3n/gemma3n_backbone_test.py::Gemma3nBackboneTest::test_saved_model_multimodal
+keras_hub/src/models/gemma3n/gemma3n_backbone_test.py::Gemma3nBackboneTest::test_saved_model_text_only
+keras_hub/src/models/gemma3n/gemma3n_causal_lm_preprocessor_test.py
+keras_hub/src/models/gemma3n/gemma3n_causal_lm_test.py
+keras_hub/src/models/gemma3n/gemma3n_tokenizer_test.py
+keras_hub/src/models/gemma4/gemma4_assistant_causal_lm_test.py
+keras_hub/src/models/gemma4/gemma4_audio_converter_test.py
+# Left out, float8: test_embedding_model
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_all_text_layers_have_layer_scalar
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_architecture_characteristics_text_and_vision
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_architecture_characteristics_text_only
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_audio_backbone_basics
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_backbone_basics_text_and_vision
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_backbone_basics_text_only
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_backbone_layer_attention_pattern
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_double_wide_mlp
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_moe_architecture
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_partial_rotary
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_saved_model_text_and_vision
+keras_hub/src/models/gemma4/gemma4_backbone_test.py::Gemma4BackboneTest::test_saved_model_text_only
+keras_hub/src/models/gemma4/gemma4_causal_lm_preprocessor_test.py
+keras_hub/src/models/gemma4/gemma4_causal_lm_test.py
+keras_hub/src/models/gemma4/gemma4_decoder_block_test.py
+keras_hub/src/models/gemma4/gemma4_image_converter_test.py
+keras_hub/src/models/gemma4/gemma4_layers_test.py
+keras_hub/src/models/gemma4/gemma4_lora_test.py
+keras_hub/src/models/gemma4/gemma4_tokenizer_test.py
+keras_hub/src/models/gemma4/gemma4_video_converter_test.py
+keras_hub/src/models/gemma4/gemma4_vision_encoder_test.py
+keras_hub/src/models/gpt2/gpt2_causal_lm_preprocessor_test.py
+keras_hub/src/models/gpt2/gpt2_causal_lm_test.py
+keras_hub/src/models/gpt2/gpt2_preprocessor_test.py
+keras_hub/src/models/gpt2/gpt2_tokenizer_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/gpt_neo_x/gpt_neo_x_backbone_test.py::GPTNeoXBackboneTest::test_activation
+keras_hub/src/models/gpt_neo_x/gpt_neo_x_backbone_test.py::GPTNeoXBackboneTest::test_tie_word_embeddings_false
+keras_hub/src/models/gpt_neo_x/gpt_neo_x_causal_lm_preprocessor_test.py
+keras_hub/src/models/gpt_neo_x/gpt_neo_x_causal_lm_test.py
+keras_hub/src/models/gpt_neo_x/gpt_neo_x_tokenizer_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/gpt_oss/gpt_oss_backbone_test.py::GptOssBackboneTest::test_num_parameters
+keras_hub/src/models/gpt_oss/gpt_oss_causal_lm_preprocessor_test.py
+keras_hub/src/models/gpt_oss/gpt_oss_causal_lm_test.py
+keras_hub/src/models/hgnetv2/hgnetv2_backbone_test.py
+keras_hub/src/models/hgnetv2/hgnetv2_image_classifier_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/llama/llama_backbone_test.py::LlamaTest::test_num_parameters
+keras_hub/src/models/llama/llama_causal_lm_preprocessor_test.py
+keras_hub/src/models/llama/llama_causal_lm_test.py
+keras_hub/src/models/llama/llama_tokenizer_test.py
+keras_hub/src/models/llama3/llama3_causal_lm_preprocessor_test.py
+keras_hub/src/models/llama3/llama3_causal_lm_test.py
+keras_hub/src/models/llama3/llama3_tokenizer_test.py
+keras_hub/src/models/masked_lm_preprocessor_test.py
+keras_hub/src/models/metaclip_2/metaclip_2_preprocessor_test.py
+keras_hub/src/models/metaclip_2/metaclip_2_tokenizer_test.py
+# Left out, float8: test_backbone_basics, test_explicit_head_dim,
+#   test_llama_4_scaling_beta
+keras_hub/src/models/mistral/mistral_backbone_test.py::MistralBackboneTest::test_num_parameters
+keras_hub/src/models/mistral/mistral_causal_lm_preprocessor_test.py
+keras_hub/src/models/mistral/mistral_causal_lm_test.py
+keras_hub/src/models/mistral/mistral_tokenizer_test.py
+# Left out, float8: test_backbone_basics_text_only, test_tie_word_embeddings
+keras_hub/src/models/mistral3/mistral3_backbone_test.py::Mistral3BackboneTest::test_backbone_basics_text_and_vision
+keras_hub/src/models/mistral3/mistral3_backbone_test.py::Mistral3BackboneTest::test_mixed_image_sizes
+keras_hub/src/models/mistral3/mistral3_backbone_test.py::Mistral3BackboneTest::test_num_parameters
+keras_hub/src/models/mistral3/mistral3_backbone_test.py::Mistral3BackboneTest::test_too_many_placeholders_raises
+keras_hub/src/models/mistral3/mistral3_backbone_test.py::Mistral3BackboneTest::test_variable_images_per_prompt
+keras_hub/src/models/mistral3/mistral3_backbone_test.py::Mistral3BackboneTest::test_vision_encoder_without_projector_raises
+keras_hub/src/models/mistral3/mistral3_causal_lm_preprocessor_test.py
+keras_hub/src/models/mistral3/mistral3_causal_lm_test.py
+keras_hub/src/models/mistral3/mistral3_image_converter_test.py
+keras_hub/src/models/mistral3/mistral3_tokenizer_test.py
+keras_hub/src/models/mistral3/mistral3_vision_encoder_test.py
+keras_hub/src/models/mit/mit_backbone_test.py
+keras_hub/src/models/mit/mit_image_classifier_test.py
+keras_hub/src/models/mixtral/mixtral_backbone_test.py
+keras_hub/src/models/mixtral/mixtral_causal_lm_preprocessor_test.py
+keras_hub/src/models/mixtral/mixtral_causal_lm_test.py
+# Left out, float8: test_backbone_basics, test_backbone_layer_norm,
+#   test_backbone_without_pooler_dense
+keras_hub/src/models/mobile_bert/mobile_bert_backbone_test.py::MobileBertBackboneTest::test_callable_activation_serialization
+keras_hub/src/models/mobile_bert/mobile_bert_backbone_test.py::MobileBertBackboneTest::test_custom_serializable_activation_round_trip
+keras_hub/src/models/mobile_bert/mobile_bert_backbone_test.py::MobileBertBackboneTest::test_invalid_normalization_type
+keras_hub/src/models/mobile_bert/mobile_bert_backbone_test.py::MobileBertBackboneTest::test_invalid_num_ffn
+keras_hub/src/models/mobile_bert/mobile_bert_backbone_test.py::MobileBertBackboneTest::test_preset_metadata_path
+keras_hub/src/models/mobile_bert/mobile_bert_backbone_test.py::MobileBertBackboneTest::test_rejects_indivisible_heads
+keras_hub/src/models/mobile_bert/mobile_bert_backbone_test.py::MobileBertBackboneTest::test_rejects_non_positive_heads_or_bottleneck_dim
+keras_hub/src/models/mobile_bert/mobile_bert_backbone_test.py::MobileBertBackboneTest::test_segment_ids_affect_output
+keras_hub/src/models/mobile_bert/mobile_bert_layers_test.py
+keras_hub/src/models/mobile_bert/mobile_bert_masked_lm_preprocessor_test.py
+keras_hub/src/models/mobile_bert/mobile_bert_masked_lm_test.py
+keras_hub/src/models/mobile_bert/mobile_bert_text_classifier_preprocessor_test.py
+keras_hub/src/models/mobile_bert/mobile_bert_text_classifier_test.py
+keras_hub/src/models/mobile_bert/mobile_bert_text_embedder_preprocessor_test.py
+keras_hub/src/models/mobile_bert/mobile_bert_text_embedder_test.py
+keras_hub/src/models/mobile_bert/mobile_bert_tokenizer_test.py
+keras_hub/src/models/mobilenet/mobilenet_backbone_test.py
+keras_hub/src/models/mobilenet/mobilenet_image_classifier_test.py
+keras_hub/src/models/mobilenetv5/mobilenetv5_backbone_test.py
+keras_hub/src/models/mobilenetv5/mobilenetv5_image_classifier_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/modern_bert/modern_bert_backbone_test.py::ModernBertBackboneTest::test_alternating_attention_logic
+keras_hub/src/models/modern_bert/modern_bert_backbone_test.py::ModernBertBackboneTest::test_serialization
+keras_hub/src/models/modern_bert/modern_bert_backbone_test.py::ModernBertBackboneTest::test_variable_sequence_length
+keras_hub/src/models/modern_bert/modern_bert_layers_test.py
+keras_hub/src/models/modern_bert/modern_bert_masked_lm_preprocessor_test.py
+keras_hub/src/models/modern_bert/modern_bert_masked_lm_test.py
+keras_hub/src/models/modern_bert/modern_bert_text_classifier_preprocessor_test.py
+keras_hub/src/models/modern_bert/modern_bert_text_classifier_test.py
+keras_hub/src/models/modern_bert/modern_bert_text_embedder_preprocessor_test.py
+keras_hub/src/models/modern_bert/modern_bert_text_embedder_test.py
+keras_hub/src/models/modern_bert/modern_bert_tokenizer_test.py
+# Left out, moonshine: test_python_matches_tf
+keras_hub/src/models/moonshine/moonshine_audio_converter_test.py::MoonshineAudioConverterTest::test_correctness
+keras_hub/src/models/moonshine/moonshine_audio_converter_test.py::MoonshineAudioConverterTest::test_get_config
+keras_hub/src/models/moonshine/moonshine_audio_converter_test.py::MoonshineAudioConverterTest::test_grain_outputs_numpy
+keras_hub/src/models/moonshine/moonshine_audio_converter_test.py::MoonshineAudioConverterTest::test_normalization
+keras_hub/src/models/moonshine/moonshine_audio_converter_test.py::MoonshineAudioConverterTest::test_output_shape
+keras_hub/src/models/moonshine/moonshine_audio_converter_test.py::MoonshineAudioConverterTest::test_padding
+keras_hub/src/models/moonshine/moonshine_audio_converter_test.py::MoonshineAudioConverterTest::test_sampling_rate_validation
+keras_hub/src/models/moonshine/moonshine_audio_converter_test.py::MoonshineAudioConverterTest::test_serialization
+keras_hub/src/models/moonshine/moonshine_audio_converter_test.py::MoonshineAudioConverterTest::test_tf_data_pipeline
+# Left out, grain: test_grain_pipeline_generate_preprocess
+keras_hub/src/models/moonshine/moonshine_audio_to_text_preprocessor_test.py::MoonshineAudioToTextPreprocessorTest::test_generate_postprocess
+keras_hub/src/models/moonshine/moonshine_audio_to_text_preprocessor_test.py::MoonshineAudioToTextPreprocessorTest::test_generate_postprocess_batched
+keras_hub/src/models/moonshine/moonshine_audio_to_text_preprocessor_test.py::MoonshineAudioToTextPreprocessorTest::test_generate_preprocess
+keras_hub/src/models/moonshine/moonshine_audio_to_text_preprocessor_test.py::MoonshineAudioToTextPreprocessorTest::test_grain_pipeline
+keras_hub/src/models/moonshine/moonshine_audio_to_text_preprocessor_test.py::MoonshineAudioToTextPreprocessorTest::test_preprocessor_basics
+keras_hub/src/models/moonshine/moonshine_audio_to_text_preprocessor_test.py::MoonshineAudioToTextPreprocessorTest::test_serialization
+keras_hub/src/models/moonshine/moonshine_audio_to_text_test.py
+keras_hub/src/models/moonshine/moonshine_backbone_test.py
+keras_hub/src/models/moonshine/moonshine_layers_test.py
+keras_hub/src/models/moonshine/moonshine_tokenizer_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/mpnet/mpnet_backbone_test.py::MPNetBackboneTest::test_padding_does_not_change_outputs
+keras_hub/src/models/mpnet/mpnet_backbone_test.py::MPNetBackboneTest::test_shared_relative_position_bias
+keras_hub/src/models/mpnet/mpnet_layers_test.py
+keras_hub/src/models/mpnet/mpnet_text_embedder_preprocessor_test.py
+keras_hub/src/models/mpnet/mpnet_text_embedder_test.py
+keras_hub/src/models/mpnet/mpnet_tokenizer_test.py
+keras_hub/src/models/muse_glimmer/muse_glimmer_assistant_causal_lm_test.py
+keras_hub/src/models/muse_glimmer/muse_glimmer_attention_test.py
+# Left out, float8: test_assistant_backbone_basics,
+#   test_assistant_checkpoint_flags, test_backbone_basics_text_and_vision,
+#   test_backbone_basics_text_only
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_assistant_full_attention_layer_uses_rope
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_context_projection_layer_ids_flag
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_context_projection_requires_bidirectional_attention
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_dtype_reaches_vision_encoder_from_config
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_enable_qk_scale_and_gate_false_flag
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_fit_with_images_over_one_query_block
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_invalid_layer_types_raise
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_qk_norm_with_scale_flag
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_quantize_text_and_vision
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_quantize_text_only
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_quantized_config_round_trip
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_query_heads_must_be_multiple_of_key_value_heads
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_saved_model_text_and_vision
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_saved_model_text_only
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_text_only_call_on_multimodal_backbone
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_use_bidirectional_attention_flag
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_use_centered_norm_false_flag
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_use_external_embeddings_flag
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_use_sandwich_norm_false_flag
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_vision_batch_of_two
+keras_hub/src/models/muse_glimmer/muse_glimmer_backbone_test.py::MuseGlimmerBackboneTest::test_vision_encoder_requires_projector_hidden_dim
+keras_hub/src/models/muse_glimmer/muse_glimmer_causal_lm_preprocessor_test.py
+keras_hub/src/models/muse_glimmer/muse_glimmer_causal_lm_test.py
+keras_hub/src/models/muse_glimmer/muse_glimmer_decoder_test.py
+keras_hub/src/models/muse_glimmer/muse_glimmer_image_converter_test.py
+keras_hub/src/models/muse_glimmer/muse_glimmer_layers_test.py
+keras_hub/src/models/muse_glimmer/muse_glimmer_tokenizer_test.py
+keras_hub/src/models/muse_glimmer/muse_glimmer_video_converter_test.py
+keras_hub/src/models/muse_glimmer/muse_glimmer_vision_encoder_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_attention_get_config_keeps_kernel_initializer
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_attention_projections_get_independent_initializers
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_bidirectional_attention
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_get_config_preserves_new_args
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_missing_required_args
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_num_parameters
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_precision_policies
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_router_computes_in_float32
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_router_is_not_quantized
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_sliding_window_mask
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_small_forward_matches_reference
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_top_k_router_is_stable_guard
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_backbone_test.py::OpenAIPrivacyFilterBackboneTest::test_yarn_rope_matches_hf
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_token_classifier_preprocessor_test.py
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_token_classifier_test.py
+keras_hub/src/models/openai_privacy_filter/openai_privacy_filter_tokenizer_test.py
+keras_hub/src/models/opt/opt_causal_lm_preprocessor_test.py
+keras_hub/src/models/opt/opt_causal_lm_test.py
+keras_hub/src/models/opt/opt_tokenizer_test.py
+keras_hub/src/models/pali_gemma/pali_gemma_causal_lm_preprocessor_test.py
+keras_hub/src/models/pali_gemma/pali_gemma_causal_lm_test.py
+keras_hub/src/models/pali_gemma/pali_gemma_decoder_block_test.py
+keras_hub/src/models/pali_gemma/pali_gemma_vit_test.py
+keras_hub/src/models/parseq/parseq_backbone_test.py
+keras_hub/src/models/parseq/parseq_causal_lm_preprocessor_test.py
+keras_hub/src/models/parseq/parseq_tokenizer_test.py
+keras_hub/src/models/phi3/phi3_causal_lm_preprocessor_test.py
+keras_hub/src/models/phi3/phi3_causal_lm_test.py
+keras_hub/src/models/phi3/phi3_rotary_embedding_test.py
+keras_hub/src/models/phi3/phi3_tokenizer_test.py
+keras_hub/src/models/preprocessor_test.py
+keras_hub/src/models/qwen/qwen_causal_lm_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_backbone_test.py::Qwen2_5VLBackboneTest::test_num_parameters
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_backbone_test.py::Qwen2_5VLMultimodalBackboneTest::test_backbone_basics
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_backbone_test.py::Qwen2_5VLMultimodalBackboneTest::test_backbone_mrope_positions
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_backbone_test.py::Qwen2_5VLMultimodalBackboneTest::test_backbone_mrope_sequential_equals_1d
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_backbone_test.py::Qwen2_5VLMultimodalBackboneTest::test_backbone_text_only_injection
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_backbone_test.py::Qwen2_5VLMultimodalBackboneTest::test_mixed_bfloat16_forward
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_backbone_test.py::Qwen2_5VLMultimodalBackboneTest::test_multimodal_backbone_builds
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_backbone_test.py::Qwen2_5VLMultimodalBackboneTest::test_multimodal_backbone_forward
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_causal_lm_preprocessor_test.py
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_causal_lm_test.py
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_image_converter_test.py
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_tokenizer_test.py
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_video_converter_test.py
+keras_hub/src/models/qwen2_5_vl/qwen2_5_vl_vision_encoder_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/qwen2_vl/qwen2_vl_backbone_test.py::Qwen2VLMultimodalBackboneTest::test_backbone_basics
+keras_hub/src/models/qwen2_vl/qwen2_vl_backbone_test.py::Qwen2VLMultimodalBackboneTest::test_backbone_mrope_positions
+keras_hub/src/models/qwen2_vl/qwen2_vl_backbone_test.py::Qwen2VLMultimodalBackboneTest::test_backbone_mrope_sequential_equals_1d
+keras_hub/src/models/qwen2_vl/qwen2_vl_backbone_test.py::Qwen2VLMultimodalBackboneTest::test_backbone_text_only_injection
+keras_hub/src/models/qwen2_vl/qwen2_vl_backbone_test.py::Qwen2VLMultimodalBackboneTest::test_mixed_bfloat16_forward
+keras_hub/src/models/qwen2_vl/qwen2_vl_backbone_test.py::Qwen2VLMultimodalBackboneTest::test_multimodal_backbone_builds
+keras_hub/src/models/qwen2_vl/qwen2_vl_backbone_test.py::Qwen2VLMultimodalBackboneTest::test_multimodal_backbone_forward
+keras_hub/src/models/qwen2_vl/qwen2_vl_causal_lm_preprocessor_test.py
+keras_hub/src/models/qwen2_vl/qwen2_vl_causal_lm_test.py
+keras_hub/src/models/qwen2_vl/qwen2_vl_image_converter_test.py
+keras_hub/src/models/qwen2_vl/qwen2_vl_tokenizer_test.py
+keras_hub/src/models/qwen2_vl/qwen2_vl_video_converter_test.py
+keras_hub/src/models/qwen2_vl/qwen2_vl_vision_encoder_test.py
+keras_hub/src/models/qwen3/qwen3_backbone_test.py
+keras_hub/src/models/qwen3/qwen3_causal_lm_preprocessor_test.py
+keras_hub/src/models/qwen3/qwen3_causal_lm_test.py
+keras_hub/src/models/qwen3/qwen3_text_embedder_preprocessor_test.py
+keras_hub/src/models/qwen3/qwen3_text_embedder_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/qwen3_5/qwen3_5_backbone_test.py::Qwen3_5BackboneTest::test_num_parameters
+keras_hub/src/models/qwen3_5/qwen3_5_backbone_test.py::Qwen3_5MultimodalBackboneTest::test_interleave_embeddings
+keras_hub/src/models/qwen3_5/qwen3_5_backbone_test.py::Qwen3_5MultimodalBackboneTest::test_multimodal_backbone_builds
+keras_hub/src/models/qwen3_5/qwen3_5_backbone_test.py::Qwen3_5MultimodalBackboneTest::test_multimodal_backbone_forward
+keras_hub/src/models/qwen3_5/qwen3_5_backbone_test.py::Qwen3_5MultimodalBackboneTest::test_vision_encoder_standalone
+keras_hub/src/models/qwen3_5/qwen3_5_causal_lm_preprocessor_test.py
+keras_hub/src/models/qwen3_5/qwen3_5_causal_lm_test.py
+keras_hub/src/models/qwen3_5/qwen3_5_video_converter_test.py
+keras_hub/src/models/qwen3_5/qwen3_5_vision_encoder_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/qwen3_5_moe/qwen3_5_moe_backbone_test.py::Qwen3_5MoeBackboneTest::test_auxiliary_loss
+keras_hub/src/models/qwen3_5_moe/qwen3_5_moe_backbone_test.py::Qwen3_5MoeBackboneTest::test_num_parameters
+keras_hub/src/models/qwen3_5_moe/qwen3_5_moe_causal_lm_preprocessor_test.py
+keras_hub/src/models/qwen3_5_moe/qwen3_5_moe_causal_lm_test.py
+keras_hub/src/models/qwen3_asr/qwen3_asr_audio_converter_test.py
+keras_hub/src/models/qwen3_asr/qwen3_asr_audio_encoder_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/qwen3_asr/qwen3_asr_backbone_test.py::Qwen3ASRBackboneTest::test_audio_dimensions_are_required
+keras_hub/src/models/qwen3_asr/qwen3_asr_backbone_test.py::Qwen3ASRBackboneTest::test_float16_masked_no_nan
+keras_hub/src/models/qwen3_asr/qwen3_asr_backbone_test.py::Qwen3ASRBackboneTest::test_variable_audio_lengths
+keras_hub/src/models/qwen3_asr/qwen3_asr_backbone_test.py::Qwen3ASRBackboneTest::test_zero_length_audio_mel
+keras_hub/src/models/qwen3_asr/qwen3_asr_causal_lm_preprocessor_test.py
+keras_hub/src/models/qwen3_asr/qwen3_asr_causal_lm_test.py
+keras_hub/src/models/qwen3_asr/qwen3_asr_tokenizer_test.py
+keras_hub/src/models/qwen3_moe/qwen3_moe_backbone_test.py
+keras_hub/src/models/qwen3_moe/qwen3_moe_causal_lm_preprocessor_test.py
+keras_hub/src/models/qwen3_moe/qwen3_moe_causal_lm_test.py
+keras_hub/src/models/qwen3_vl/qwen3_vl_attention_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLBackboneTest::test_empty_batch
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLBackboneTest::test_num_parameters
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLBackboneTest::test_position_ids_change_output
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLBackboneTest::test_position_ids_default_to_1d
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLBackboneTest::test_tie_word_embeddings
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_backbone_basics
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_batch_matches_single_samples
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_bfloat16_preset_reloads_in_float32
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_config_roundtrip
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_deepstack_depends_on_vision_indices
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_functional_symbolic_text_inputs
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_mismatched_vision_width
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_mixed_bfloat16_forward
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_num_parameters
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_partial_vision_inputs_raise
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_single_frame_pixels_match_repeated_frames
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_text_only_call_on_multimodal_backbone
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_text_only_predict_on_multimodal_backbone
+keras_hub/src/models/qwen3_vl/qwen3_vl_backbone_test.py::Qwen3VLMultimodalBackboneTest::test_vision_inputs_change_output
+keras_hub/src/models/qwen3_vl/qwen3_vl_causal_lm_preprocessor_test.py
+keras_hub/src/models/qwen3_vl/qwen3_vl_causal_lm_test.py
+keras_hub/src/models/qwen3_vl/qwen3_vl_decoder_test.py
+keras_hub/src/models/qwen3_vl/qwen3_vl_image_converter_test.py
+keras_hub/src/models/qwen3_vl/qwen3_vl_layers_test.py
+keras_hub/src/models/qwen3_vl/qwen3_vl_lora_test.py
+keras_hub/src/models/qwen3_vl/qwen3_vl_tokenizer_test.py
+keras_hub/src/models/qwen3_vl/qwen3_vl_video_converter_test.py
+keras_hub/src/models/qwen3_vl/qwen3_vl_vision_encoder_test.py
+keras_hub/src/models/qwen_moe/qwen_moe_backbone_test.py
+keras_hub/src/models/qwen_moe/qwen_moe_causal_lm_preprocessor_test.py
+keras_hub/src/models/qwen_moe/qwen_moe_causal_lm_test.py
+keras_hub/src/models/resnet/resnet_backbone_test.py
+keras_hub/src/models/resnet/resnet_image_classifier_test.py
+keras_hub/src/models/retinanet/feature_pyramid_test.py
+keras_hub/src/models/retinanet/prediction_head_test.py
+keras_hub/src/models/retinanet/retinanet_backbone_test.py
+keras_hub/src/models/retinanet/retinanet_label_encoder_test.py
+keras_hub/src/models/roberta/roberta_masked_lm_preprocessor_test.py
+keras_hub/src/models/roberta/roberta_masked_lm_test.py
+keras_hub/src/models/roberta/roberta_text_classifier_preprocessor_test.py
+keras_hub/src/models/roberta/roberta_text_classifier_test.py
+keras_hub/src/models/roberta/roberta_tokenizer_test.py
+keras_hub/src/models/roformer_v2/roformer_v2_masked_lm_preprocessor_test.py
+keras_hub/src/models/roformer_v2/roformer_v2_text_classifier_preprocessor_test.py
+keras_hub/src/models/roformer_v2/roformer_v2_tokenizer_test.py
+keras_hub/src/models/rqvae/rqvae_backbone_test.py
+keras_hub/src/models/rwkv7/rwkv7_causal_lm_preprocessor_test.py
+keras_hub/src/models/rwkv7/rwkv7_causal_lm_test.py
+keras_hub/src/models/rwkv7/rwkv7_tokenizer_test.py
+keras_hub/src/models/sam/sam_backbone_test.py
+keras_hub/src/models/sam/sam_image_segmenter_test.py
+keras_hub/src/models/sam/sam_mask_decoder_test.py
+keras_hub/src/models/sam/sam_prompt_encoder_test.py
+keras_hub/src/models/sam3/sam3_pc_image_segmenter_test.py
+keras_hub/src/models/segformer/segformer_backbone_test.py
+keras_hub/src/models/segformer/segformer_image_segmenter_test.py
+keras_hub/src/models/seq_2_seq_lm_preprocessor_test.py
+keras_hub/src/models/siglip/siglip_preprocessor_test.py
+keras_hub/src/models/siglip/siglip_tokenizer_test.py
+keras_hub/src/models/smollm3/smollm3_backbone_test.py
+keras_hub/src/models/smollm3/smollm3_causal_lm_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/smolvlm2/smolvlm2_backbone_test.py::SmolVLM2BackboneTest::test_config_roundtrip
+keras_hub/src/models/smolvlm2/smolvlm2_backbone_test.py::SmolVLM2BackboneTest::test_connector
+keras_hub/src/models/smolvlm2/smolvlm2_backbone_test.py::SmolVLM2BackboneTest::test_multimodal_forward
+keras_hub/src/models/smolvlm2/smolvlm2_backbone_test.py::SmolVLM2BackboneTest::test_num_parameters
+keras_hub/src/models/smolvlm2/smolvlm2_backbone_test.py::SmolVLM2BackboneTest::test_pixel_values_without_vision_indices_raises
+keras_hub/src/models/smolvlm2/smolvlm2_backbone_test.py::SmolVLM2BackboneTest::test_text_only_forward
+keras_hub/src/models/smolvlm2/smolvlm2_backbone_test.py::SmolVLM2BackboneTest::test_vision_encoder_standalone
+keras_hub/src/models/smolvlm2/smolvlm2_causal_lm_preprocessor_test.py
+keras_hub/src/models/smolvlm2/smolvlm2_causal_lm_test.py
+keras_hub/src/models/smolvlm2/smolvlm2_image_converter_test.py
+keras_hub/src/models/smolvlm2/smolvlm2_tokenizer_test.py
+keras_hub/src/models/smolvlm2/smolvlm2_video_converter_test.py
+keras_hub/src/models/smolvlm2/smolvlm2_vision_encoder_test.py
+keras_hub/src/models/stable_diffusion_3/stable_diffusion_3_backbone_test.py
+keras_hub/src/models/stable_diffusion_3/stable_diffusion_3_image_to_image_test.py
+keras_hub/src/models/stable_diffusion_3/stable_diffusion_3_inpaint_test.py
+keras_hub/src/models/stable_diffusion_3/stable_diffusion_3_text_to_image_preprocessor_test.py
+keras_hub/src/models/stable_diffusion_3/stable_diffusion_3_text_to_image_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/swin_transformer/swin_transformer_backbone_test.py::SwinTransformerBackboneTest::test_drop_path_training_step
+keras_hub/src/models/t5/t5_preprocessor_test.py
+keras_hub/src/models/t5/t5_seq_2_seq_lm_preprocessor_test.py
+keras_hub/src/models/t5/t5_seq_2_seq_lm_test.py
+keras_hub/src/models/t5/t5_tokenizer_test.py
+keras_hub/src/models/t5gemma/t5gemma_seq_2_seq_lm_test.py
+keras_hub/src/models/t5gemma2/t5gemma2_seq_2_seq_lm_preprocessor_test.py
+keras_hub/src/models/t5gemma2/t5gemma2_seq_2_seq_lm_test.py
+keras_hub/src/models/task_test.py
+keras_hub/src/models/text_classifier_preprocessor_test.py
+keras_hub/src/models/text_embedder_preprocessor_test.py
+keras_hub/src/models/text_embedder_test.py
+keras_hub/src/models/token_classifier_preprocessor_test.py
+keras_hub/src/models/vae/vae_backbone_test.py
+keras_hub/src/models/vgg/vgg_backbone_test.py
+keras_hub/src/models/vgg/vgg_image_classifier_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/video_prism/video_prism_backbone_test.py::VideoPrismBackboneVideoOnlyTest::test_data_format_is_serialized
+# Left out, float8: test_backbone_basics,
+#   test_backbone_basics_without_class_token
+keras_hub/src/models/vit/vit_backbone_test.py::ViTBackboneTest::test_data_format_is_serialized
+keras_hub/src/models/vit/vit_image_classifier_test.py
+keras_hub/src/models/vit_det/vit_det_backbone_test.py
+keras_hub/src/models/whisper/whisper_audio_converter_test.py
+# Left out, float8: test_backbone_basics
+keras_hub/src/models/whisper/whisper_backbone_test.py::WhisperBackboneTest::test_key_projection_bias_absence
+keras_hub/src/models/whisper/whisper_tokenizer_test.py
+keras_hub/src/models/xception/xception_backbone_test.py
+keras_hub/src/models/xception/xception_image_classifier_test.py
+keras_hub/src/models/xlm_roberta/xlm_roberta_masked_lm_preprocessor_test.py
+keras_hub/src/models/xlm_roberta/xlm_roberta_masked_lm_test.py
+keras_hub/src/models/xlm_roberta/xlm_roberta_text_classifier_preprocessor_test.py
+keras_hub/src/models/xlm_roberta/xlm_roberta_text_classifier_test.py
+keras_hub/src/models/xlm_roberta/xlm_roberta_text_embedder_preprocessor_test.py
+keras_hub/src/models/xlm_roberta/xlm_roberta_text_embedder_test.py
+keras_hub/src/models/xlm_roberta/xlm_roberta_tokenizer_test.py
+keras_hub/src/samplers/beam_sampler_test.py
+keras_hub/src/samplers/contrastive_sampler_test.py
+keras_hub/src/samplers/entropy_bound_sampler_test.py
+keras_hub/src/samplers/greedy_sampler_test.py
+keras_hub/src/samplers/random_sampler_test.py
+keras_hub/src/samplers/serialization_test.py
+keras_hub/src/samplers/speculative_sampler_test.py
+keras_hub/src/samplers/top_k_sampler_test.py
+keras_hub/src/samplers/top_p_sampler_test.py
+keras_hub/src/tests/import_test.py
+keras_hub/src/tests/mocks/mock_gemma_tokenizers_test.py
+keras_hub/src/tests/requires_tf_marker_test.py
+keras_hub/src/tests/test_case_test.py
+keras_hub/src/tests/transformers_import_test.py
+keras_hub/src/tokenizers/byte_pair_tokenizer_test.py
+keras_hub/src/tokenizers/byte_tokenizer_test.py
+keras_hub/src/tokenizers/sentence_piece_tokenizer_test.py
+keras_hub/src/tokenizers/sentence_piece_tokenizer_trainer_test.py
+keras_hub/src/tokenizers/tokenizer_test.py
+keras_hub/src/tokenizers/unicode_codepoint_tokenizer_test.py
+keras_hub/src/tokenizers/word_piece_tokenizer_test.py
+keras_hub/src/tokenizers/word_piece_tokenizer_trainer_test.py
+keras_hub/src/utils/audio_utils_test.py
+keras_hub/src/utils/coco/coco_utils_test.py
+keras_hub/src/utils/imagenet/imagenet_utils_test.py
+keras_hub/src/utils/keras_utils_test.py
+keras_hub/src/utils/pipeline_model_test.py
+keras_hub/src/utils/preset_utils_test.py
+keras_hub/src/utils/python_utils_test.py
+keras_hub/src/utils/random_utils_test.py
+keras_hub/src/utils/tensor_utils_test.py
+keras_hub/src/utils/transformers/convert_diffusion_gemma_test.py
+keras_hub/src/utils/transformers/convert_dinov2_test.py
+keras_hub/src/utils/transformers/convert_dinov3_test.py
+keras_hub/src/utils/transformers/convert_embedding_gemma2_test.py
+keras_hub/src/utils/transformers/convert_gemma3n_test.py
+keras_hub/src/utils/transformers/convert_gemma4_test.py
+keras_hub/src/utils/transformers/convert_gpt_neo_x_test.py
+keras_hub/src/utils/transformers/convert_gpt_oss_test.py
+keras_hub/src/utils/transformers/convert_llama3_test.py
+keras_hub/src/utils/transformers/convert_mistral3_test.py
+keras_hub/src/utils/transformers/convert_mistral_test.py
+keras_hub/src/utils/transformers/convert_mixtral_test.py
+keras_hub/src/utils/transformers/convert_mobile_bert_test.py
+keras_hub/src/utils/transformers/convert_modern_bert_test.py
+keras_hub/src/utils/transformers/convert_muse_glimmer_assistant_test.py
+keras_hub/src/utils/transformers/convert_muse_glimmer_test.py
+keras_hub/src/utils/transformers/convert_openai_privacy_filter_test.py
+keras_hub/src/utils/transformers/convert_qwen2_5_vl_test.py
+keras_hub/src/utils/transformers/convert_qwen3_5_test.py
+keras_hub/src/utils/transformers/convert_qwen3_asr_test.py
+keras_hub/src/utils/transformers/convert_qwen3_moe_test.py
+keras_hub/src/utils/transformers/convert_qwen3_test.py
+keras_hub/src/utils/transformers/convert_qwen3_vl_test.py
+keras_hub/src/utils/transformers/convert_qwen_moe_test.py
+keras_hub/src/utils/transformers/convert_qwen_test.py
+keras_hub/src/utils/transformers/convert_sam3_test.py
+keras_hub/src/utils/transformers/convert_smollm3_test.py
+keras_hub/src/utils/transformers/convert_smolvlm2_test.py
+keras_hub/src/utils/transformers/convert_t5gemma2_test.py
+keras_hub/src/utils/transformers/convert_t5gemma_test.py
+# Left out, bool: test_export_to_hf
+keras_hub/src/utils/transformers/export/gemma3_test.py::TestGemma3Export::test_export_vision_model_to_hf
+keras_hub/src/utils/transformers/export/gemma3_test.py::TestGemma3Export::test_exported_files_completeness
+keras_hub/src/utils/transformers/export/gemma3_test.py::TestGemma3Export::test_rope_parameters_structure
+keras_hub/src/utils/transformers/export/gemma3_test.py::TestGemma3Export::test_vision_tokenizer_config
+# Left out, bool: test_logit_parity_text_only
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4Config::test_multimodal_config_structure
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4Config::test_rope_parameters_present
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4Config::test_text_only_backbone_architecture
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4Config::test_text_only_causallm_architecture
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4Config::test_text_only_config_fields
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4Config::test_vision_config_fields
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4Export::test_multimodal_export_to_hf
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4Export::test_text_only_export_to_hf
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4TokenizerConfig::test_tokenizer_config_export
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4TokenizerConfig::test_tokenizer_config_fields
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4WeightsMap::test_multimodal_key_presence
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4WeightsMap::test_text_only_key_presence
+keras_hub/src/utils/transformers/export/gemma4_test.py::TestGemma4WeightsMap::test_text_only_weight_shapes
+keras_hub/src/utils/transformers/export/gemma_test.py
+keras_hub/src/utils/transformers/export/gpt2_test.py
+keras_hub/src/utils/transformers/export/hf_exporter_test.py
+keras_hub/src/utils/transformers/export/mistral_test.py
+keras_hub/src/utils/transformers/preset_loader_test.py
+keras_hub/src/utils/transformers/safetensor_utils_test.py
+keras_hub/src/vllm/attention_test.py
+keras_hub/src/vllm/context_test.py
+keras_hub/src/vllm/hf_config_test.py
+keras_hub/src/vllm/mistral_route_test.py
+keras_hub/src/vllm/model_routes_test.py
+keras_hub/src/vllm/plugin_test.py
+keras_hub/src/vllm/qwen3_route_test.py
+keras_hub/src/vllm/sampler_defaults_test.py
+keras_hub/src/vllm/tokenizer_test.py
