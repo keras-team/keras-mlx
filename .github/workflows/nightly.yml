@@ -173,7 +173,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip setuptools
-          pip install build twine
+          pip install build tomlkit twine
       - name: Build wheel and sdist
         run: |
           python pip_build.py --nightly
