@@ -2,16 +2,19 @@
 
 MLX gives each process one device. Variables stay replicated and the trainer
 averages the gradients over all processes. `ModelParallel` runs the same way
-when every mesh axis its layouts name has size 1. Processes that read the
-same data shard then run the same steps.
+when every mesh axis its variable layouts name has size 1. Processes that read
+the same data shard then run the same steps.
 """
 
 import json
+import numbers
 import os
 import tempfile
 
 import mlx.core as mx
 
+from keras.src import tree
+from keras.src.backend.common import global_state
 from keras.src.random import seed_generator
 from keras.src.utils import rng_utils
 
@@ -140,8 +143,62 @@ def process_id():
     return mx.distributed.init().rank()
 
 
+def _is_sharded(layout, batch_axis=None):
+    """Return whether `layout` splits a tensor over a mesh axis.
+
+    `batch_axis` on the first dimension does not count. With no mesh, every
+    named axis counts.
+    """
+    if layout is None:
+        return False
+    mesh = layout.device_mesh
+    sizes = {} if mesh is None else dict(zip(mesh.axis_names, mesh.shape))
+    return any(
+        sizes.get(axis) != 1
+        for i, axis in enumerate(layout.axes)
+        if axis is not None and not (i == 0 and axis == batch_axis)
+    )
+
+
+def _check_layout(layout, shape, received):
+    """Raise if `layout` does not fit a tensor of `shape`."""
+    if len(layout.axes) > len(shape):
+        raise ValueError(
+            "The layout has more axes than the tensor has dimensions. "
+            f"{received}"
+        )
+    named = [axis for axis in layout.axes if axis is not None]
+    if len(set(named)) != len(named):
+        raise ValueError(
+            f"A layout can name each device mesh axis only once. {received}"
+        )
+
+
 def distribute_tensor(tensor, layout):
-    """Return `tensor` unchanged, a process keeps its own values."""
+    """Return `tensor` unchanged, a process keeps its own part of the batch."""
+    if layout is None:
+        return tensor
+    # A layer output can be a structure of tensors.
+    for value in tree.flatten(tensor):
+        shape = getattr(value, "shape", None)
+        if shape is None and isinstance(value, numbers.Number):
+            shape = ()
+        if shape is not None:
+            received = f"Received: shape={shape}, layout={layout}"
+            _check_layout(layout, shape, received)
+    distribution = global_state.get_global_attribute("distribution")
+    batch_axis = None if distribution is None else distribution.batch_dim_name
+    if batch_axis is None and layout.device_mesh is not None:
+        # Keras distributions default the batch axis to the first mesh axis.
+        batch_axis = layout.device_mesh.axis_names[0]
+    if _is_sharded(layout, batch_axis):
+        raise NotImplementedError(
+            "The MLX backend only supports splitting a tensor over the batch "
+            "axis on its first dimension. Every other axis of the layout must "
+            "be `None` or a device mesh axis of size 1. A `LayoutMap` key "
+            "also matches layer outputs, whose paths end in `/output`. "
+            f"Received: layout={layout}"
+        )
     return tensor
 
 

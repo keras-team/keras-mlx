@@ -462,14 +462,44 @@ class DataParallelTest(testing.TestCase):
         self.assertEqual(backend_dlib.process_id(), 0)
         self.assertLen(keras.distribution.list_devices(), 1)
 
-    def test_distribute_tensor(self):
+    @parameterized.parameters(True, False)
+    def test_distribute_tensor(self, with_distribution):
         x = np.ones((4, 2), "float32")
-        self.assertIs(backend_dlib.distribute_tensor(x, None), x)
-        replicated = keras.distribution.TensorLayout([None, None])
-        self.assertIs(backend_dlib.distribute_tensor(x, replicated), x)
-        # A process keeps its own values, as for an activation layout.
-        sharded = keras.distribution.TensorLayout(["batch", None])
-        self.assertIs(backend_dlib.distribute_tensor(x, sharded), x)
+        self.assertIs(keras.distribution.distribute_tensor(x, None), x)
+        mesh = keras.distribution.DeviceMesh(
+            (2, 1, 2), ["batch", "one", "model"], ["cpu:0"] * 4
+        )
+        if with_distribution:
+            keras.distribution.set_distribution(
+                keras.distribution.ModelParallel(
+                    layout_map=keras.distribution.LayoutMap(mesh)
+                )
+            )
+        # A process already holds its own part of the batch.
+        for axes in ([None, None], ["batch", None], ["batch", "one"]):
+            layout = keras.distribution.TensorLayout(axes, mesh)
+            self.assertIs(keras.distribution.distribute_tensor(x, layout), x)
+        for axes in ([None, "model"], ["model", None], [None, "batch"]):
+            layout = keras.distribution.TensorLayout(axes, mesh)
+            with self.assertRaisesRegex(
+                NotImplementedError, "only supports splitting a tensor"
+            ):
+                keras.distribution.distribute_tensor(x, layout)
+        # A layer can return a structure of tensors.
+        layout = keras.distribution.TensorLayout(["batch", None], mesh)
+        outputs = (x, {"y": x}, None)
+        self.assertIs(
+            keras.distribution.distribute_tensor(outputs, layout), outputs
+        )
+        # A scalar has no batch dimension to split.
+        for axes in (["batch"], [None]):
+            layout = keras.distribution.TensorLayout(axes, mesh)
+            for tensor in (1.0, 1, np.float32(1), (x[:, 0], np.ones(()))):
+                with self.assertRaisesRegex(ValueError, "more axes than"):
+                    keras.distribution.distribute_tensor(tensor, layout)
+        layout = keras.distribution.TensorLayout(["batch", "batch"], mesh)
+        with self.assertRaisesRegex(ValueError, "only once"):
+            keras.distribution.distribute_tensor(x, layout)
 
     def test_backend_mesh_and_layout(self):
         mesh = keras.distribution.DeviceMesh(
@@ -508,6 +538,21 @@ class DataParallelTest(testing.TestCase):
         )
         outputs = keras.layers.Dense(3, name="dense")(np.ones((4, 2)))
         self.assertEqual(outputs.shape, (4, 3))
+
+    def test_sharded_output_layout_raises(self):
+        mesh = keras.distribution.DeviceMesh(
+            (1, 2), ["batch", "model"], ["cpu:0"] * 2
+        )
+        layout_map = keras.distribution.LayoutMap(mesh)
+        layout_map["dense/output"] = (None, "model")
+        keras.distribution.set_distribution(
+            keras.distribution.ModelParallel(layout_map=layout_map)
+        )
+        layer = keras.layers.Dense(3, name="dense")
+        with self.assertRaisesRegex(
+            NotImplementedError, "only supports splitting a tensor"
+        ):
+            layer(np.ones((4, 2)))
 
     def test_frozen_weights_are_not_averaged(self):
         model = keras.Sequential(

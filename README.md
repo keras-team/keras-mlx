@@ -57,7 +57,8 @@ model.fit(x, y, batch_size=128, epochs=2)
 - A custom `train_step` or `test_step` takes `(state, data)`, as on the JAX
   backend.
 - `keras.distribution.DataParallel` is supported, with one process per
-  device. `ModelParallel` is not.
+  device. `ModelParallel` works when every variable layout is replicated, that
+  is each axis is `None` or a device mesh axis of size 1.
 - Evaluating MLX arrays in a forked process can hang, so use the `spawn`
   start method with `multiprocessing`.
 
