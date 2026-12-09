@@ -1,8 +1,8 @@
 """Tests for `keras.distribution` on the MLX backend.
 
-The multi process test runs this file as two workers on the ring backend,
-then checks that they end with the weights a single process gets on the
-global batches.
+The multi process tests run this file as workers on the ring backend, then
+check that they end with the weights a single process gets on the global
+batches.
 """
 
 import gc
@@ -18,6 +18,7 @@ from unittest import mock
 
 import mlx.core as mx
 import numpy as np
+from absl.testing import parameterized
 
 import keras
 from keras.src import testing
@@ -68,6 +69,20 @@ class _LastMean(keras.metrics.Metric):
 
     def result(self):
         return keras.ops.convert_to_tensor(self.value)
+
+
+class _Rows(keras.metrics.Metric):
+    """The number of rows seen, a sum that a duplicated shard would inflate."""
+
+    def __init__(self):
+        super().__init__(name="rows")
+        self.rows = self.add_variable((), "zeros")
+
+    def update_state(self, y_true, y_pred, sample_weight=None):
+        self.rows.assign_add(keras.ops.shape(y_true)[0])
+
+    def result(self):
+        return keras.ops.convert_to_tensor(self.rows)
 
 
 def _model(
@@ -288,8 +303,35 @@ def _stop_worker(kind, rank):
     return results
 
 
-def _worker(out_dir, kind):
+def _model_parallel_worker(mesh_shape, kernel_axis=None):
+    mesh_shape = tuple(int(size) for size in mesh_shape.split("x"))
+    mesh = keras.distribution.DeviceMesh(
+        mesh_shape, ["batch", "model"], keras.distribution.list_devices()
+    )
+    layout_map = keras.distribution.LayoutMap(mesh)
+    if kernel_axis is not None:
+        layout_map[".*kernel"] = (None, kernel_axis)
+    keras.distribution.set_distribution(
+        keras.distribution.ModelParallel(layout_map=layout_map)
+    )
+    x, y = _data()
+    model = _model(seed=0, metrics=["mae", _Rows(), _LastMean("mean")])
+    history = model.fit(_Batches(x, y), epochs=2, shuffle=False, verbose=0)
+    evaluated = model.evaluate(_Batches(x, y), return_dict=True, verbose=0)
+    return {
+        "weights": _flat_weights(model),
+        "evaluated": [evaluated[key] for key in sorted(evaluated)],
+        **history.history,
+    }
+
+
+def _worker(out_dir, kind, *args):
     keras.distribution.initialize()
+    if kind == "model_parallel":
+        results = _model_parallel_worker(*args)
+        rank = backend_dlib.process_id()
+        np.savez(os.path.join(out_dir, f"{rank}.npz"), **results)
+        return
     keras.distribution.set_distribution(
         keras.distribution.DataParallel(
             auto_shard_dataset=kind in ("py_dataset", "tf_data")
@@ -420,14 +462,44 @@ class DataParallelTest(testing.TestCase):
         self.assertEqual(backend_dlib.process_id(), 0)
         self.assertLen(keras.distribution.list_devices(), 1)
 
-    def test_distribute_tensor(self):
+    @parameterized.parameters(True, False)
+    def test_distribute_tensor(self, with_distribution):
         x = np.ones((4, 2), "float32")
-        self.assertIs(backend_dlib.distribute_tensor(x, None), x)
-        replicated = keras.distribution.TensorLayout([None, None])
-        self.assertIs(backend_dlib.distribute_tensor(x, replicated), x)
-        sharded = keras.distribution.TensorLayout(["batch", None])
-        with self.assertRaises(NotImplementedError):
-            backend_dlib.distribute_tensor(x, sharded)
+        self.assertIs(keras.distribution.distribute_tensor(x, None), x)
+        mesh = keras.distribution.DeviceMesh(
+            (2, 1, 2), ["batch", "one", "model"], ["cpu:0"] * 4
+        )
+        if with_distribution:
+            keras.distribution.set_distribution(
+                keras.distribution.ModelParallel(
+                    layout_map=keras.distribution.LayoutMap(mesh)
+                )
+            )
+        # A process already holds its own part of the batch.
+        for axes in ([None, None], ["batch", None], ["batch", "one"]):
+            layout = keras.distribution.TensorLayout(axes, mesh)
+            self.assertIs(keras.distribution.distribute_tensor(x, layout), x)
+        for axes in ([None, "model"], ["model", None], [None, "batch"]):
+            layout = keras.distribution.TensorLayout(axes, mesh)
+            with self.assertRaisesRegex(
+                NotImplementedError, "only supports splitting a tensor"
+            ):
+                keras.distribution.distribute_tensor(x, layout)
+        # A layer can return a structure of tensors.
+        layout = keras.distribution.TensorLayout(["batch", None], mesh)
+        outputs = (x, {"y": x}, None)
+        self.assertIs(
+            keras.distribution.distribute_tensor(outputs, layout), outputs
+        )
+        # A scalar has no batch dimension to split.
+        for axes in (["batch"], [None]):
+            layout = keras.distribution.TensorLayout(axes, mesh)
+            for tensor in (1.0, 1, np.float32(1), (x[:, 0], np.ones(()))):
+                with self.assertRaisesRegex(ValueError, "more axes than"):
+                    keras.distribution.distribute_tensor(tensor, layout)
+        layout = keras.distribution.TensorLayout(["batch", "batch"], mesh)
+        with self.assertRaisesRegex(ValueError, "only once"):
+            keras.distribution.distribute_tensor(x, layout)
 
     def test_backend_mesh_and_layout(self):
         mesh = keras.distribution.DeviceMesh(
@@ -437,22 +509,50 @@ class DataParallelTest(testing.TestCase):
         layout = keras.distribution.TensorLayout([None, None], mesh)
         self.assertIs(layout.backend_layout, layout)
 
-    def test_model_parallel_raises(self):
+    def test_model_parallel_single_process(self):
+        x, y = _data()
+        expected = _model(seed=0)
+        expected.fit(x, y, verbose=0)
         mesh = keras.distribution.DeviceMesh(
             (1,), ["model"], keras.distribution.list_devices()
         )
         layout_map = keras.distribution.LayoutMap(mesh)
+        # The model axis has size 1, so the kernels stay whole.
+        layout_map[".*kernel"] = (None, "model")
         keras.distribution.set_distribution(
             keras.distribution.ModelParallel(layout_map=layout_map)
         )
-        x, y = _data()
         model = _model(seed=0)
-        with self.assertRaises(NotImplementedError):
-            model.fit(x, y, verbose=0)
-        with self.assertRaises(NotImplementedError):
-            model.predict(x, verbose=0)
-        with self.assertRaises(NotImplementedError):
-            model.predict_on_batch(x)
+        model.fit(x, y, verbose=0)
+        self.assertAllClose(_flat_weights(model), _flat_weights(expected))
+        self.assertAllClose(
+            model.predict_on_batch(x), expected.predict_on_batch(x)
+        )
+
+    def test_output_layout_keeps_shape(self):
+        mesh = keras.distribution.DeviceMesh((2,), ["batch"], ["cpu:0"] * 2)
+        layout_map = keras.distribution.LayoutMap(mesh)
+        layout_map["dense/output"] = ("batch", None)
+        keras.distribution.set_distribution(
+            keras.distribution.ModelParallel(layout_map=layout_map)
+        )
+        outputs = keras.layers.Dense(3, name="dense")(np.ones((4, 2)))
+        self.assertEqual(outputs.shape, (4, 3))
+
+    def test_sharded_output_layout_raises(self):
+        mesh = keras.distribution.DeviceMesh(
+            (1, 2), ["batch", "model"], ["cpu:0"] * 2
+        )
+        layout_map = keras.distribution.LayoutMap(mesh)
+        layout_map["dense/output"] = (None, "model")
+        keras.distribution.set_distribution(
+            keras.distribution.ModelParallel(layout_map=layout_map)
+        )
+        layer = keras.layers.Dense(3, name="dense")
+        with self.assertRaisesRegex(
+            NotImplementedError, "only supports splitting a tensor"
+        ):
+            layer(np.ones((4, 2)))
 
     def test_frozen_weights_are_not_averaged(self):
         model = keras.Sequential(
@@ -471,6 +571,7 @@ class DataParallelTest(testing.TestCase):
             return values
 
         x, y = _data()
+        keras.distribution.set_distribution(keras.distribution.DataParallel())
         with (
             mock.patch.object(trainer, "_replica_group", mx.distributed.init),
             mock.patch.object(trainer, "average_gradients", average_gradients),
@@ -479,22 +580,32 @@ class DataParallelTest(testing.TestCase):
         # The gradients, then the moving mean and variance.
         self.assertEqual(averaged[:2], [4, 2])
 
+    def test_unit_axis_layout_is_replicated(self):
+        mesh = keras.distribution.DeviceMesh(
+            (2, 1), ["batch", "model"], ["cpu:0"] * 2
+        )
+        layout = keras.distribution.TensorLayout([None, "model"], mesh)
+        variable = keras.Variable(np.ones((2, 3)), layout=layout)
+        self.assertAllEqual(variable, np.ones((2, 3)))
+
     def test_sharded_layout_raises(self):
         mesh = keras.distribution.DeviceMesh(
-            (1,), ["batch"], keras.distribution.list_devices()
+            (2, 1), ["batch", "model"], ["cpu:0"] * 2
         )
         layout = keras.distribution.TensorLayout(["batch", None], mesh)
-        with self.assertRaisesRegex(NotImplementedError, "every axis"):
-            keras.Variable(np.ones((2, 3)), layout=layout)
-        with self.assertRaisesRegex(NotImplementedError, "every axis"):
-            keras.layers.Layer().add_weight(
-                shape=(2, 3), initializer="ones", layout=layout
+        message = (
+            r"Every axis of the layout must be `None` or a device mesh axis "
+            r"of size 1. Received: path=kernel, shape=\(2, 3\), layout="
+        )
+        with self.assertRaisesRegex(NotImplementedError, message):
+            keras.Variable(np.ones((2, 3)), layout=layout, name="kernel")
+        with self.assertRaisesRegex(NotImplementedError, "path=layer/kernel"):
+            keras.layers.Layer(name="layer").add_weight(
+                shape=(2, 3), initializer="ones", layout=layout, name="kernel"
             )
 
     def test_sharded_layout_raises_before_initializer_eval(self):
-        mesh = keras.distribution.DeviceMesh(
-            (1,), ["batch"], keras.distribution.list_devices()
-        )
+        mesh = keras.distribution.DeviceMesh((2,), ["batch"], ["cpu:0"] * 2)
         layout = keras.distribution.TensorLayout(["batch"], mesh)
         with mock.patch("mlx.core.eval") as evaluate:
             with self.assertRaises(NotImplementedError):
@@ -508,16 +619,14 @@ class DataParallelTest(testing.TestCase):
         self.assertEqual(layer.kernel._layout.axes, (None, None))
 
     def test_sharded_rule_from_distribution_raises(self):
-        mesh = keras.distribution.DeviceMesh(
-            (1,), ["batch"], keras.distribution.list_devices()
-        )
+        mesh = keras.distribution.DeviceMesh((2,), ["batch"], ["cpu:0"] * 2)
         layout_map = keras.distribution.LayoutMap(mesh)
         layout_map["dense/kernel"] = ("batch", None)
         keras.distribution.set_distribution(
             keras.distribution.ModelParallel(layout_map=layout_map)
         )
-        with self.assertRaises(NotImplementedError):
-            keras.layers.Dense(3).build((None, 2))
+        with self.assertRaisesRegex(NotImplementedError, "path=dense/kernel"):
+            keras.layers.Dense(3, name="dense").build((None, 2))
 
     def test_mesh_size_must_match_processes(self):
         device = keras.distribution.list_devices()[:1]
@@ -539,20 +648,54 @@ class DataParallelTest(testing.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "one device per process"):
                 trainer._replica_group()
+        mesh = keras.distribution.DeviceMesh(
+            (1, 2), ["batch", "model"], device * 2
+        )
+        layout_map = keras.distribution.LayoutMap(mesh)
+        keras.distribution.set_distribution(
+            keras.distribution.ModelParallel(layout_map=layout_map)
+        )
+        with self.assertRaisesRegex(ValueError, "one device per process"):
+            trainer._replica_group()
 
-    def _run_workers(self, *args):
+    def test_uneven_warning_names_the_data_shards(self):
+        mesh = keras.distribution.DeviceMesh(
+            (2, 2), ["batch", "model"], [f"cpu:{i}" for i in range(4)]
+        )
+        x, y = _data()
+        iterator = trainer.MLXEpochIterator(x, y, batch_size=PER_PROCESS_BATCH)
+        iterator.group = mx.distributed.init()
+        # Four processes read two data shards, and another has no batch left.
+        with (
+            mock.patch.object(backend_dlib, "num_processes", lambda: 4),
+            mock.patch.object(iterator, "_vote", lambda count: 0),
+        ):
+            keras.distribution.set_distribution(
+                keras.distribution.ModelParallel(
+                    layout_map=keras.distribution.LayoutMap(mesh)
+                )
+            )
+            with (
+                self.assertWarnsRegex(
+                    UserWarning, "Received: num_data_shards=2"
+                ),
+                self.assertRaises(StopIteration),
+            ):
+                next(iter(iterator))
+
+    def _run_workers(self, *args, num_processes=NUM_PROCESSES):
         addresses = ",".join(
-            f"127.0.0.1:{port}" for port in _free_ports(NUM_PROCESSES)
+            f"127.0.0.1:{port}" for port in _free_ports(num_processes)
         )
         with tempfile.TemporaryDirectory() as out_dir:
             workers = []
             logs = []
             try:
-                for rank in range(NUM_PROCESSES):
+                for rank in range(num_processes):
                     env = dict(
                         os.environ,
                         KERAS_DISTRIBUTION_JOB_ADDRESSES=addresses,
-                        KERAS_DISTRIBUTION_NUM_PROCESSES=str(NUM_PROCESSES),
+                        KERAS_DISTRIBUTION_NUM_PROCESSES=str(num_processes),
                         KERAS_DISTRIBUTION_PROCESS_ID=str(rank),
                         # A script doesn't see keras in the cwd.
                         PYTHONPATH=os.pathsep.join(sys.path),
@@ -592,7 +735,7 @@ class DataParallelTest(testing.TestCase):
                 for log in logs:
                     log.close()
             results = []
-            for rank in range(NUM_PROCESSES):
+            for rank in range(num_processes):
                 with np.load(os.path.join(out_dir, f"{rank}.npz")) as result:
                     results.append(dict(result))
         return results
@@ -613,6 +756,38 @@ class DataParallelTest(testing.TestCase):
 
     def test_auto_shard_tf_data(self):
         self._check_auto_shard("tf_data")
+
+    @parameterized.named_parameters(
+        # Both processes read the whole dataset. The kernels name the batch
+        # axis, which has size 1, so they stay whole.
+        ("model", 1, 2, "batch"),
+        # Two processes read each data shard.
+        ("batch_and_model", 2, 2, None),
+    )
+    def test_model_parallel_matches_single_process(
+        self, batch, model, kernel_axis
+    ):
+        args = [f"{batch}x{model}"]
+        if kernel_axis is not None:
+            args.append(kernel_axis)
+        results = self._run_workers(
+            "model_parallel", *args, num_processes=batch * model
+        )
+        x, y = _data()
+        expected = _model(seed=0, metrics=["mae", _Rows(), _LastMean("mean")])
+        kwargs = dict(batch_size=PER_PROCESS_BATCH * batch, verbose=0)
+        history = expected.fit(x, y, epochs=2, shuffle=False, **kwargs)
+        evaluated = expected.evaluate(x, y, return_dict=True, **kwargs)
+        for result in results:
+            self.assertAllClose(result["weights"], _flat_weights(expected))
+            for key, value in history.history.items():
+                self.assertAllClose(result[key], value)
+            # Every row counts once, however many processes read it.
+            self.assertAllEqual(result["rows"], [len(x)] * 2)
+            self.assertAllClose(
+                result["evaluated"],
+                [evaluated[key] for key in sorted(evaluated)],
+            )
 
     def test_metric_aggregation(self):
         results = self._run_workers("metrics")

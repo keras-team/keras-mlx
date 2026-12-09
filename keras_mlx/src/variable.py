@@ -14,6 +14,13 @@ class Variable(KerasVariable):
         distribution = global_state.get_global_attribute("distribution")
         if self._layout is None and distribution is not None:
             self._layout = distribution.get_variable_layout(self)
+        if distribution_lib._is_sharded(self._layout):
+            raise NotImplementedError(
+                "The MLX backend only supports replicated variables. Every "
+                "axis of the layout must be `None` or a device mesh axis of "
+                f"size 1. Received: path={self.path}, shape={self.shape}, "
+                f"layout={self._layout}"
+            )
 
     def _initialize(self, value):
         # `get_variable_layout` reads the shape, so set it first.
@@ -27,8 +34,6 @@ class Variable(KerasVariable):
         mx.eval(self._value)
 
     def _direct_assign(self, value):
-        if self._layout is not None:
-            value = distribution_lib.distribute_tensor(value, self._layout)
         self._value = value
 
     def _convert_to_tensor(self, value, dtype=None):

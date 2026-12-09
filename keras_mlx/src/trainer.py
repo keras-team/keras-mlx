@@ -12,6 +12,7 @@ from keras.src import tree
 from keras.src.backend import config
 from keras.src.backend.common.stateless_scope import StatelessScope
 from keras.src.distribution.distribution_lib import DataParallel
+from keras.src.distribution.distribution_lib import ModelParallel
 from keras.src.distribution.distribution_lib import distribution
 from keras.src.ops.function import Function
 from keras.src.trainers.data_adapters import array_slicing
@@ -28,34 +29,42 @@ from keras_mlx.src.random import tracing_compiled_step
 
 
 def _replica_group():
-    """Return the process group when training data parallel, else `None`."""
+    """Return the process group when training distributed, else `None`."""
     dist = distribution()
     if dist is None:
         return None
-    if not isinstance(dist, DataParallel):
+    if not isinstance(dist, (DataParallel, ModelParallel)):
         raise NotImplementedError(
-            "The MLX backend only supports `keras.distribution.DataParallel`. "
+            "The MLX backend only supports `keras.distribution.DataParallel` "
+            "and `keras.distribution.ModelParallel`. "
             f"Received: distribution={dist}"
         )
-    if dist.num_model_replicas != dist.num_processes:
+    num_devices = dist.device_mesh.devices.size
+    if num_devices != dist.num_processes:
         raise ValueError(
             "The device mesh must have one device per process. "
-            f"Received: {dist.num_model_replicas} devices "
-            f"and {dist.num_processes} processes"
+            f"Received: num_devices={num_devices}, "
+            f"num_processes={dist.num_processes}"
         )
     if dist.num_processes == 1:
         return None
     return mx.distributed.init()
 
 
-def _combine(value, aggregation, group):
-    """Return a metric variable's value combined over the processes."""
+def _combine(value, aggregation, group, dist):
+    """Return a metric variable's value combined over the data shards."""
     if aggregation == "only_first_replica":
         return distribution_lib.broadcast(value, group)
+    num_shards = dist.num_data_shards
+    if num_shards < group.size():
+        # Processes that read the same shard hold the same state, so only
+        # the first adds it. `where` keeps the graph the same on all.
+        first = group.rank() == dist.data_shard_id * group.size() // num_shards
+        value = mx.where(first, value, mx.zeros_like(value))
     # Most metric state is a sum over samples. "none" is summed too.
     total = distribution_lib.all_sum(value, group)
     if aggregation == "mean":
-        total = total / group.size()
+        total = total / num_shards
     # The cast makes a bool the OR of the processes.
     return total.astype(value.dtype)
 
@@ -425,8 +434,9 @@ class Trainer(BaseTrainer):
         group = _replica_group()
         if group is None:
             return super().get_metrics_result()
+        dist = distribution()
         values = [
-            _combine(v.value, v.aggregation, group)
+            _combine(v.value, v.aggregation, group, dist)
             for v in self.metrics_variables
         ]
         with StatelessScope(
@@ -1183,10 +1193,13 @@ class MLXEpochIterator(EpochIterator):
         count = self._vote(len(data))
         self.stopped = count < 0
         if 0 <= count < len(data):
+            # Processes that read the same data shard have the same batches.
+            num_shards = distribution().num_data_shards
             warnings.warn(
                 "This process has more batches than another process and "
                 "leaves the extra ones out of training and metrics. Make the "
-                "number of batches a multiple of the number of processes.",
+                "number of batches a multiple of the number of data shards. "
+                f"Received: num_data_shards={num_shards}",
                 stacklevel=2,
             )
             if count == 0:
