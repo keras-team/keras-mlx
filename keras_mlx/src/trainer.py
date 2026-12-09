@@ -108,8 +108,9 @@ class Trainer(BaseTrainer):
         self.test_function = None
         self.predict_function = None
         self._state_synced = True
-        self._weights_broadcast = False
+        self._broadcast_weight_count = 0
         self._broadcast_optimizer = None
+        self._broadcast_optimizer_count = 0
 
     def state_sync(self):
         if not getattr(self, "_mlx_state", None) or self._state_synced:
@@ -435,20 +436,27 @@ class Trainer(BaseTrainer):
             return super().get_metrics_result()
 
     def _broadcast_weights(self, optimizer=False):
-        # Start every replica from the weights of process 0, once per model.
+        # Start every replica from the weights of process 0. A model built
+        # after an earlier call has more weights, so they go out again.
         group = _replica_group()
         if group is None:
             return
-        variables = []
-        if not self._weights_broadcast:
-            self._weights_broadcast = True
-            variables += self.trainable_variables + self.non_trainable_variables
+        variables = self.trainable_variables + self.non_trainable_variables
+        if len(variables) == self._broadcast_weight_count:
+            variables = []
+        else:
+            self._broadcast_weight_count = len(variables)
         broadcast = self._broadcast_optimizer and self._broadcast_optimizer()
-        if optimizer and broadcast is not self.optimizer:
+        count = len(self.optimizer.variables) if optimizer else 0
+        if optimizer and (
+            broadcast is not self.optimizer
+            or count != self._broadcast_optimizer_count
+        ):
             # Optimizers such as `ScheduleFreeAdamW` copy the weights when
-            # built, which is before this. Weak, so a replaced optimizer is
-            # neither kept alive nor saved.
+            # built, so a build sends their state again. Weak, so a replaced
+            # optimizer is neither kept alive nor saved.
             self._broadcast_optimizer = weakref.ref(self.optimizer)
+            self._broadcast_optimizer_count = count
             variables += self.optimizer.variables
         for v in variables:
             v.assign(distribution_lib.broadcast(v.value, group))
@@ -564,27 +572,27 @@ class Trainer(BaseTrainer):
         return compiled_step
 
     def make_train_function(self, force=False):
+        self._broadcast_weights(optimizer=True)
         if self.train_function is not None and not force:
             return
-        self._broadcast_weights(optimizer=True)
         train_step = self._compile_step(self.train_step)
 
         step_function = self._make_function(train_step)
         self.train_function = step_function
 
     def make_test_function(self, force=False):
+        self._broadcast_weights()
         if self.test_function is not None and not force:
             return
-        self._broadcast_weights()
         test_step = self._compile_step(self.test_step)
 
         step_function = self._make_function(test_step)
         self.test_function = step_function
 
     def make_predict_function(self, force=False):
+        self._broadcast_weights()
         if self.predict_function is not None and not force:
             return
-        self._broadcast_weights()
         predict_step = self._compile_step(self.predict_step)
 
         step_function = self._make_function(
