@@ -443,10 +443,12 @@ class Trainer(BaseTrainer):
         if not self._weights_broadcast:
             self._weights_broadcast = True
             variables += self.trainable_variables + self.non_trainable_variables
-        if optimizer and self._broadcast_optimizer is not self.optimizer:
+        broadcast = self._broadcast_optimizer and self._broadcast_optimizer()
+        if optimizer and broadcast is not self.optimizer:
             # Optimizers such as `ScheduleFreeAdamW` copy the weights when
-            # built, which is before this.
-            self._broadcast_optimizer = self.optimizer
+            # built, which is before this. Weak, so a replaced optimizer is
+            # neither kept alive nor saved.
+            self._broadcast_optimizer = weakref.ref(self.optimizer)
             variables += self.optimizer.variables
         for v in variables:
             v.assign(distribution_lib.broadcast(v.value, group))

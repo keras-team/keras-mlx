@@ -5,6 +5,7 @@ then checks that they end with the weights a single process gets on the
 global batches.
 """
 
+import gc
 import os
 import socket
 import subprocess
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 import warnings
+import weakref
 from unittest import mock
 
 import mlx.core as mx
@@ -308,7 +310,7 @@ def _worker(out_dir, kind):
         np.savez(os.path.join(out_dir, f"{rank}.npz"), **_metrics_worker(rank))
         return
     x, y = _data()
-    if kind not in ("manual", "optimizer_state"):
+    if kind not in ("manual", "optimizer_state", "optimizer_replaced"):
         if kind == "py_dataset":
             dataset = _Batches(x, y)
         else:
@@ -345,6 +347,18 @@ def _worker(out_dir, kind):
             os.path.join(out_dir, f"{rank}.npz"),
             weights=_flat_weights(model),
             optimizer_variables=_flat_optimizer_variables(model),
+        )
+        return
+    if kind == "optimizer_replaced":
+        model = _model(seed=rank)
+        fit_args = dict(batch_size=PER_PROCESS_BATCH, shuffle=False, verbose=0)
+        model.fit(x[idx], y[idx], **fit_args)
+        replaced = weakref.ref(model.optimizer)
+        # A replaced optimizer kept alive here would also be saved.
+        model.compile(optimizer="sgd", loss="mse")
+        gc.collect()
+        np.savez(
+            os.path.join(out_dir, f"{rank}.npz"), released=replaced() is None
         )
         return
     # initialize() synced the seed, so these weights match without a fit.
@@ -688,6 +702,10 @@ class DataParallelTest(testing.TestCase):
             for result in results:
                 self.assertAllClose(result[key], expected)
             self.assertAllEqual(results[0][key], results[1][key])
+
+    def test_replaced_optimizer_is_released(self):
+        for result in self._run_workers("optimizer_replaced"):
+            self.assertTrue(result["released"])
 
     def test_matches_single_process(self):
         results = self._run_workers("manual")
