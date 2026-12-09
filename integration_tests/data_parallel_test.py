@@ -351,8 +351,13 @@ def _worker(out_dir, kind):
         return
     if kind == "optimizer_replaced":
         model = _model(seed=rank)
-        fit_args = dict(batch_size=PER_PROCESS_BATCH, shuffle=False, verbose=0)
-        model.fit(x[idx], y[idx], **fit_args)
+        model.fit(
+            x[idx],
+            y[idx],
+            batch_size=PER_PROCESS_BATCH,
+            shuffle=False,
+            verbose=0,
+        )
         replaced = weakref.ref(model.optimizer)
         # A replaced optimizer kept alive here would also be saved.
         model.compile(optimizer="sgd", loss="mse")
