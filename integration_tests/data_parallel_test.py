@@ -5,6 +5,7 @@ then checks that they end with the weights a single process gets on the
 global batches.
 """
 
+import gc
 import os
 import socket
 import subprocess
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 import warnings
+import weakref
 from unittest import mock
 
 import mlx.core as mx
@@ -68,7 +70,13 @@ class _LastMean(keras.metrics.Metric):
         return keras.ops.convert_to_tensor(self.value)
 
 
-def _model(seed, metrics=("mae",), hidden_layers=1, steps_per_execution=1):
+def _model(
+    seed,
+    metrics=("mae",),
+    hidden_layers=1,
+    steps_per_execution=1,
+    optimizer="adam",
+):
     if seed is not None:
         keras.utils.set_random_seed(seed)
     model = keras.Sequential(
@@ -82,7 +90,7 @@ def _model(seed, metrics=("mae",), hidden_layers=1, steps_per_execution=1):
         ]
     )
     model.compile(
-        optimizer="adam",
+        optimizer=optimizer,
         loss="mse",
         metrics=None if metrics is None else list(metrics),
         steps_per_execution=steps_per_execution,
@@ -92,6 +100,12 @@ def _model(seed, metrics=("mae",), hidden_layers=1, steps_per_execution=1):
 
 def _flat_weights(model):
     return np.concatenate([w.ravel() for w in model.get_weights()])
+
+
+def _flat_optimizer_variables(model):
+    return np.concatenate(
+        [v.numpy().ravel() for v in model.optimizer.variables]
+    )
 
 
 def _last_means():
@@ -296,7 +310,7 @@ def _worker(out_dir, kind):
         np.savez(os.path.join(out_dir, f"{rank}.npz"), **_metrics_worker(rank))
         return
     x, y = _data()
-    if kind != "manual":
+    if kind not in ("manual", "optimizer_state", "optimizer_replaced"):
         if kind == "py_dataset":
             dataset = _Batches(x, y)
         else:
@@ -317,6 +331,41 @@ def _worker(out_dir, kind):
         + rank * PER_PROCESS_BATCH
         + np.arange(PER_PROCESS_BATCH)
     ).ravel()
+    if kind == "optimizer_state":
+        # A different seed per process, and an optimizer that copies the
+        # weights when `fit()` builds it.
+        model = _model(seed=rank, optimizer="ScheduleFreeAdamW")
+        model.fit(
+            x[idx],
+            y[idx],
+            batch_size=PER_PROCESS_BATCH,
+            epochs=2,
+            shuffle=False,
+            verbose=0,
+        )
+        np.savez(
+            os.path.join(out_dir, f"{rank}.npz"),
+            weights=_flat_weights(model),
+            optimizer_variables=_flat_optimizer_variables(model),
+        )
+        return
+    if kind == "optimizer_replaced":
+        model = _model(seed=rank)
+        model.fit(
+            x[idx],
+            y[idx],
+            batch_size=PER_PROCESS_BATCH,
+            shuffle=False,
+            verbose=0,
+        )
+        replaced = weakref.ref(model.optimizer)
+        # A replaced optimizer kept alive here would also be saved.
+        model.compile(optimizer="sgd", loss="mse")
+        gc.collect()
+        np.savez(
+            os.path.join(out_dir, f"{rank}.npz"), released=replaced() is None
+        )
+        return
     # initialize() synced the seed, so these weights match without a fit.
     synced = _flat_weights(_model(seed=None))
     # A different seed per process, the trainer broadcasts process 0.
@@ -643,6 +692,25 @@ class DataParallelTest(testing.TestCase):
             self.assertTrue(result["stopped_stop_evaluating"])
             self.assertEqual(result["stopped_warnings"], 0)
         self.assertAllClose(results[0]["stopped"], results[1]["stopped"])
+
+    def test_optimizer_state_broadcast(self):
+        results = self._run_workers("optimizer_state")
+        x, y = _data()
+        model = _model(seed=0, optimizer="ScheduleFreeAdamW")
+        model.fit(
+            x, y, batch_size=GLOBAL_BATCH, epochs=2, shuffle=False, verbose=0
+        )
+        for key, expected in (
+            ("weights", _flat_weights(model)),
+            ("optimizer_variables", _flat_optimizer_variables(model)),
+        ):
+            for result in results:
+                self.assertAllClose(result[key], expected)
+            self.assertAllEqual(results[0][key], results[1][key])
+
+    def test_replaced_optimizer_is_released(self):
+        for result in self._run_workers("optimizer_replaced"):
+            self.assertTrue(result["released"])
 
     def test_matches_single_process(self):
         results = self._run_workers("manual")

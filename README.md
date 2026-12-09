@@ -1,12 +1,68 @@
 # MLX backend implementation for Keras
 
-## Dtypes
+`keras-mlx` lets Keras run on [MLX](https://github.com/ml-explore/mlx), Apple's
+array framework. On a Mac with Apple silicon, models train and run on the GPU
+through Metal. On Linux they run on the CPU.
 
-64-bit dtypes are capped to 32 bits on CPU and on Metal, like the JAX backend
-with x64 off, so `int64` gives `int32` and `float64` gives `float32`.
-`convert_to_tensor` raises `OverflowError` for a Python int that does not fit
-the dtype. In ops on integer arrays, a Python int outside the int32 range
-raises the same error, and one inside it wraps into the array dtype.
+## Installation
+
+`keras-mlx` needs Keras 3.16 or later and Python 3.11 or later. Its version
+follows Keras, so `keras-mlx` 3.16 goes with Keras 3.16.
+
+```
+pip install "keras[mlx]>=3.16"
+```
+
+## Usage
+
+Select the backend with the `KERAS_BACKEND` environment variable before
+importing Keras, or set `"backend": "mlx"` in `~/.keras/keras.json`.
+
+```python
+import os
+
+os.environ["KERAS_BACKEND"] = "mlx"
+
+import keras
+import numpy as np
+
+model = keras.Sequential(
+    [
+        keras.Input(shape=(784,)),
+        keras.layers.Dense(512, activation="relu"),
+        keras.layers.Dense(10),
+    ]
+)
+model.compile(
+    optimizer="adam",
+    loss=keras.losses.SparseCategoricalCrossentropy(from_logits=True),
+    metrics=["accuracy"],
+)
+x = np.random.rand(1024, 784).astype("float32")
+y = np.random.randint(0, 10, 1024)
+model.fit(x, y, batch_size=128, epochs=2)
+```
+
+## Limitations
+
+- 64-bit dtypes are capped to 32 bits on CPU and on Metal, like the JAX
+  backend with x64 off, so `int64` gives `int32` and `float64` gives
+  `float32`. `convert_to_tensor` raises `OverflowError` for a Python int that
+  does not fit the dtype. In ops on integer arrays, a Python int outside the
+  int32 range raises the same error, and one inside it wraps into the array
+  dtype.
+- `float8` quantization, sparse tensors and ragged tensors are not supported.
+- Unseeded random ops raise inside a compiled `fit`, `evaluate` or `predict`,
+  as on the JAX backend. Pass a `keras.random.SeedGenerator` as the seed.
+- A custom `train_step` or `test_step` takes `(state, data)`, as on the JAX
+  backend.
+- `keras.distribution.DataParallel` is supported, with one process per
+  device. `ModelParallel` is not.
+- Evaluating MLX arrays in a forked process can hang, so use the `spawn`
+  start method with `multiprocessing`.
+
+The Keras tests excluded for this backend are listed in
+[`excluded_tests.txt`](https://github.com/keras-team/keras-mlx/blob/main/excluded_tests.txt), each with its reason.
 
 ## Local development
 

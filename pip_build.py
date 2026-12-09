@@ -41,7 +41,7 @@ def ignore_files(_, filenames):
 
 
 def read_version(version_path):
-    """Read `__version__` statically from `version.py` without importing."""
+    """Read `__version__` statically from `version_path` without importing."""
     tree = ast.parse(version_path.read_text(), filename=str(version_path))
     for node in tree.body:
         if isinstance(node, ast.Assign):
@@ -93,7 +93,7 @@ def export_version_string(build_path, version, is_nightly=False):
         version = f"{match.group(1)}.dev{date:%Y%m%d%H%M}"
         dist_pkg_name = _rewrite_nightly_pyproject(build_path, package_name)
 
-    version_path = build_path / package / "src" / "version.py"
+    version_path = build_path / package / "__init__.py"
     version_contents, subs = re.subn(
         r'^__version__\s*=\s*["\'][^"\']*["\']',
         f'__version__ = "{version}"',
@@ -144,7 +144,7 @@ def build(root_path, is_nightly=False):
     build_path.mkdir()
     try:
         copy_source_to_build_directory(root_path, build_path)
-        version_file = build_path / package / "src" / "version.py"
+        version_file = build_path / package / "__init__.py"
         current_version = read_version(version_file)
         dist_pkg_name, version = export_version_string(
             build_path, current_version, is_nightly

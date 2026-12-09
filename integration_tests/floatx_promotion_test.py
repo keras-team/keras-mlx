@@ -49,7 +49,10 @@ BINARY_FLOAT_OPS = [
     "arctan2",
     "divide",
     "divide_no_nan",
+    "float_power",
+    "gammainc",
     "logaddexp",
+    "logaddexp2",
     "true_divide",
 ]
 
@@ -86,6 +89,16 @@ class FloatxPromotionTest(testing.TestCase):
         self.assertDType(fn(x, x), floatx)
         self.assertDType(fn(x, 2), floatx)
         self.assertDType(fn(x, np.ones((2, 3), "float32")), "float32")
+
+    @parameterized.product(
+        op=BINARY_FLOAT_OPS, dtype=("bfloat16", "float16", "float32")
+    )
+    def test_binary_keeps_float_dtype(self, op, dtype):
+        fn = getattr(ops, op)
+        x = np.ones((2, 3), dtype)
+        self.assertDType(fn(x, x), dtype)
+        self.assertDType(fn(x, 2.0), dtype)
+        self.assertDType(fn(2.0, x), dtype)
 
     @parameterized.parameters("bfloat16", "float16", "float32")
     def test_cdist(self, floatx):

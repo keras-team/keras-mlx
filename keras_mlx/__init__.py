@@ -1,1 +1,1 @@
-from keras_mlx.src.version import __version__
+__version__ = "3.17.0.dev0"

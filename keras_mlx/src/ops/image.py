@@ -682,11 +682,11 @@ def _scale_and_translate(
     w_mats = {}
     for i, d in enumerate(spatial_dims):
         if d == 1:  # height dimension
-            w_mats[d] = _compute_weight_mat(
+            w_mats[d] = _cached_weight_mat(
                 H_in, H_out, scale[i], translation[i], kernel, antialias
             )
         elif d == 2:  # width dimension
-            w_mats[d] = _compute_weight_mat(
+            w_mats[d] = _cached_weight_mat(
                 W_in, W_out, scale[i], translation[i], kernel, antialias
             )
         else:
@@ -738,6 +738,32 @@ def _compute_weight_mat(
         weights,
         0,
     )
+
+
+# Larger weight matrices are rebuilt on every call, so the cache holds at
+# most 128 * 4 MiB.
+_MAX_CACHED_WEIGHT_MAT_SIZE = 2**20
+
+
+def _cached_weight_mat(
+    input_size, output_size, scale, translation, kernel, antialias
+):
+    args = (input_size, output_size, scale, translation, kernel, antialias)
+    if input_size * output_size > _MAX_CACHED_WEIGHT_MAT_SIZE:
+        return _compute_weight_mat(*args)
+    return _evaluated_weight_mat(*args)
+
+
+@functools.lru_cache(maxsize=128)
+def _evaluated_weight_mat(
+    input_size, output_size, scale, translation, kernel, antialias
+):
+    # Sizes repeat call after call, so build each matrix once and keep it.
+    weights = _compute_weight_mat(
+        input_size, output_size, scale, translation, kernel, antialias
+    )
+    mx.eval(weights)
+    return weights
 
 
 SCALE_AND_TRANSLATE_METHODS = {

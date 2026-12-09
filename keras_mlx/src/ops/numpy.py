@@ -601,20 +601,17 @@ def digitize(x, bins):
 
 
 def dot(x1, x2):
-    x = convert_to_tensor(x1)
-    y = convert_to_tensor(x2)
-    compute_dtype, out_dtype = _contraction_dtypes(
-        result_type(x.dtype, y.dtype)
-    )
+    x, y = _convert_non_scalars(x1, x2)
 
-    ndimx = x.ndim
-    ndimy = y.ndim
+    ndimx = getattr(x, "ndim", 0)
+    ndimy = getattr(y, "ndim", 0)
 
     # A scalar on either side is a plain multiply, which needs no contraction
     # kernel and so keeps the integer types it was given.
     if ndimx == 0 or ndimy == 0:
-        return (x * y).astype(out_dtype)
+        return multiply(x, y)
 
+    compute_dtype, out_dtype = _contraction_dtypes(_result_dtype(x, y))
     x = x.astype(compute_dtype)
     y = y.astype(compute_dtype)
 
@@ -886,6 +883,9 @@ def minimum(x1, x2):
 
 def mod(x1, x2):
     x1, x2 = _promote(x1, x2)
+    if x1.dtype == mx.bool_:
+        # The remainder of two bools is an int32, as in jax.
+        x1, x2 = x1.astype(mx.int32), x2.astype(mx.int32)
     if "int" in standardize_dtype(x2.dtype):
         # See floor_divide, an integer remainder by zero traps the same way.
         zero = x2 == 0
@@ -1406,21 +1406,19 @@ def trunc(x):
 
 
 def vdot(x1, x2):
-    x1 = convert_to_tensor(x1)
-    x2 = convert_to_tensor(x2)
-    dtype = result_type(x1.dtype, x2.dtype)
-    result_dtype = to_mlx_dtype(dtype)
+    x1, x2 = _promote(x1, x2)
     x1_conj = mx.conj(mx.reshape(x1, (x1.size,)))
     result = mx.sum(x1_conj * mx.reshape(x2, (x2.size,)))
-    return result.astype(result_dtype)
+    # mx.sum widens bool and ints narrower than 32 bits.
+    return result.astype(x1.dtype)
 
 
 def inner(x1, x2):
-    x1 = convert_to_tensor(x1)
-    x2 = convert_to_tensor(x2)
-    compute_dtype, out_dtype = _contraction_dtypes(
-        result_type(x1.dtype, x2.dtype)
-    )
+    x1, x2 = _convert_non_scalars(x1, x2)
+    if getattr(x1, "ndim", 0) == 0 or getattr(x2, "ndim", 0) == 0:
+        # A scalar has no axis to contract, and multiply keeps ints exact.
+        return multiply(x1, x2)
+    compute_dtype, out_dtype = _contraction_dtypes(_result_dtype(x1, x2))
     out = mx.inner(x1.astype(compute_dtype), x2.astype(compute_dtype))
     return out.astype(out_dtype)
 
@@ -1462,10 +1460,8 @@ def power(x1, x2):
 
 
 def float_power(x1, x2):
-    x1 = convert_to_tensor(x1)
-    x2 = convert_to_tensor(x2)
-    dtype = to_mlx_dtype(result_type(x1.dtype, x2.dtype, float))
-    return mx.power(x1.astype(dtype), x2.astype(dtype))
+    x1, x2 = _promote_to_float(x1, x2)
+    return mx.power(x1, x2)
 
 
 def negative(x):
@@ -2322,12 +2318,7 @@ def ldexp(x1, x2):
 
 
 def logaddexp2(x1, x2):
-    x1 = convert_to_tensor(x1)
-    x2 = convert_to_tensor(x2)
-    dtype = result_type(x1.dtype, x2.dtype, float)
-    mlx_dtype = to_mlx_dtype(dtype)
-    x1 = x1.astype(mlx_dtype)
-    x2 = x2.astype(mlx_dtype)
+    x1, x2 = _promote_to_float(x1, x2)
     ln2 = math.log(2)
     return mx.logaddexp(x1 * ln2, x2 * ln2) / ln2
 

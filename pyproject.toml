@@ -43,7 +43,7 @@ Repository = "https://github.com/keras-team/keras-mlx/"
 include = ["keras_mlx*"]
 
 [tool.setuptools.dynamic]
-version = {attr = "keras_mlx.src.version.__version__"}
+version = {attr = "keras_mlx.__version__"}
 
 [tool.ruff]
 line-length = 80
