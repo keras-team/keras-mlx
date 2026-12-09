@@ -352,7 +352,12 @@ def _worker(out_dir, kind, *args):
         np.savez(os.path.join(out_dir, f"{rank}.npz"), **_metrics_worker(rank))
         return
     x, y = _data()
-    if kind not in ("manual", "optimizer_state", "optimizer_replaced"):
+    if kind not in (
+        "manual",
+        "optimizer_state",
+        "optimizer_replaced",
+        "late_build",
+    ):
         if kind == "py_dataset":
             dataset = _Batches(x, y)
         else:
@@ -406,6 +411,24 @@ def _worker(out_dir, kind, *args):
         gc.collect()
         np.savez(
             os.path.join(out_dir, f"{rank}.npz"), released=replaced() is None
+        )
+        return
+    if kind == "late_build":
+        # A different seed per process, and no input shape, so the weights
+        # are built after `make_train_function()`.
+        keras.utils.set_random_seed(rank)
+        model = keras.Sequential(
+            [keras.layers.Dense(8, activation="relu"), keras.layers.Dense(1)]
+        )
+        # Its state copies the weights, so it differs per process too.
+        model.compile(optimizer="ScheduleFreeAdamW", loss="mse")
+        model.make_train_function()
+        first = idx[:PER_PROCESS_BATCH]
+        model.train_on_batch(x[first], y[first])
+        np.savez(
+            os.path.join(out_dir, f"{rank}.npz"),
+            weights=_flat_weights(model),
+            optimizer_variables=_flat_optimizer_variables(model),
         )
         return
     # initialize() synced the seed, so these weights match without a fit.
@@ -886,6 +909,11 @@ class DataParallelTest(testing.TestCase):
     def test_replaced_optimizer_is_released(self):
         for result in self._run_workers("optimizer_replaced"):
             self.assertTrue(result["released"])
+
+    def test_weights_built_late_are_broadcast(self):
+        results = self._run_workers("late_build")
+        for key in ("weights", "optimizer_variables"):
+            self.assertAllEqual(results[0][key], results[1][key])
 
     def test_matches_single_process(self):
         results = self._run_workers("manual")
