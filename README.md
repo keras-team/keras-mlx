@@ -10,7 +10,7 @@ through Metal. On Linux they run on the CPU.
 follows Keras, so `keras-mlx` 3.16 goes with Keras 3.16.
 
 ```
-pip install "keras[mlx]"
+pip install "keras[mlx]>=3.16"
 ```
 
 ## Usage
