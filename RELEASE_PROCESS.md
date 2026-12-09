@@ -11,14 +11,14 @@ with `keras` and `keras-openvino`, see
 - **Release branches:** `rX.Y` (one per minor series, e.g. `r3.17`, reused for
   all `X.Y.Z` patches)
 - **Coupled version files:**
-  - `keras_mlx/src/version.py` (`__version__`)
+  - `keras_mlx/__init__.py` (`__version__`)
   - `pyproject.toml` (`dependencies`: `"keras~=..."`)
 - **PyPI publishing:** `.github/workflows/publish-to-pypi.yml` triggers on
   `release: [published]`, so you can save a GitHub release as a **draft** first
   and click **Publish release** whenever ready (for both pre-releases and
   stable releases).
 
-| Stage / Release type | `keras_mlx/src/version.py` | `pyproject.toml` (`keras` dep) |
+| Stage / Release type | `keras_mlx/__init__.py` | `pyproject.toml` (`keras` dep) |
 | :--- | :--- | :--- |
 | `main` (dev) | `X.(Y+1).0.dev0` | `keras~=X.(Y+1).0.dev0` |
 | Minor dev pre-release (`vX.Y.0.devN` on `rX.Y`) | `X.Y.0.devN` | `keras~=X.Y.0.dev0` *(bump to `devN` only if coupled)* |
@@ -38,7 +38,7 @@ git checkout --no-track -b rX.Y upstream/main
 git push -u upstream rX.Y
 ```
 
-Confirm `keras_mlx/src/version.py` is `"X.Y.0.dev0"` and `pyproject.toml` has
+Confirm `keras_mlx/__init__.py` is `"X.Y.0.dev0"` and `pyproject.toml` has
 `"keras~=X.Y.0.dev0"`.
 
 ### 2. Publish and verify the dev pre-release (`vX.Y.0.dev0`)
@@ -81,13 +81,14 @@ Confirm `keras_mlx/src/version.py` is `"X.Y.0.dev0"` and `pyproject.toml` has
    ```
 
 4. If fixes are needed, land them on `main` first, cherry-pick into `rX.Y` via
-   a PR, bump `version.py` to `X.Y.0.dev1`, and publish `vX.Y.0.dev1`.
+   a PR, bump `keras_mlx/__init__.py` to `X.Y.0.dev1`, and publish
+   `vX.Y.0.dev1`.
 
 ### 3. Publish the stable release (`vX.Y.0`)
 
 1. Open and merge a PR targeting **`rX.Y`** that strips `.dev0` from **both**
    files:
-   - `keras_mlx/src/version.py`: `__version__ = "X.Y.0"`
+   - `keras_mlx/__init__.py`: `__version__ = "X.Y.0"`
    - `pyproject.toml`: `"keras~=X.Y.0"`
 2. Wait until `keras`, `keras-openvino`, and `keras-mlx` all have green, merged
    `X.Y.0` PRs on `rX.Y`.
@@ -110,7 +111,7 @@ Bump `main` at the same time as `keras` `master` so `keras-mlx-nightly`'s
 `keras-nightly` builds instead of staying pinned to the previous `X.Y` series.
 Open **one atomic PR** targeting **`main`** updating **both** files:
 
-- `keras_mlx/src/version.py`: `__version__ = "X.(Y+1).0.dev0"`
+- `keras_mlx/__init__.py`: `__version__ = "X.(Y+1).0.dev0"`
 - `pyproject.toml`: `"keras~=X.(Y+1).0.dev0"`
 
 ---
@@ -135,10 +136,10 @@ bump `main` for a patch release.
    `keras==X.Y.*` package.
 2. Update version files in the PR targeting `rX.Y`:
    - **Standalone `keras-mlx` patch** (usual case): bump only
-     `keras_mlx/src/version.py` to `"X.Y.Z"` and **keep** `"keras~=X.Y.0"` in
+     `keras_mlx/__init__.py` to `"X.Y.Z"` and **keep** `"keras~=X.Y.0"` in
      `pyproject.toml`.
    - **Coordinated patch** (requires a fix introduced in `keras==X.Y.Z`): bump
-     `keras_mlx/src/version.py` to `"X.Y.Z"` and `pyproject.toml` to
+     `keras_mlx/__init__.py` to `"X.Y.Z"` and `pyproject.toml` to
      `"keras~=X.Y.Z"`, and publish back-to-back with `keras` `vX.Y.Z`.
    - For larger patches, you may optionally cut a `vX.Y.Z.dev0` pre-release
      first before bumping to `X.Y.Z`.
