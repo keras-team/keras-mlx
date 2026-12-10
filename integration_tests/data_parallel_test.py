@@ -325,6 +325,63 @@ def _model_parallel_worker(mesh_shape, kernel_axis=None):
     }
 
 
+class _CountPositive(keras.layers.Layer):
+    """Counts the batches with a positive sum, in a Python branch."""
+
+    def build(self, input_shape):
+        self.kernel = self.add_weight((4, 1), initializer="ones")
+        self.count = self.add_weight((), initializer="zeros", trainable=False)
+
+    def call(self, x):
+        if float(keras.ops.sum(x)) > 0:
+            self.count.assign(self.count + 1.0)
+        return keras.ops.matmul(x, self.kernel)
+
+
+class _LastPositiveSum(keras.layers.Layer):
+    """Stores the last positive batch sum, without reading the old one."""
+
+    def build(self, input_shape):
+        self.kernel = self.add_weight((4, 1), initializer="ones")
+        self.last = self.add_weight((), initializer="zeros", trainable=False)
+
+    def call(self, x):
+        total = keras.ops.sum(x)
+        if float(total) > 0:
+            self.last.assign(total)
+        return keras.ops.matmul(x, self.kernel)
+
+
+def _overwritten_state_worker(rank):
+    model = keras.Sequential([keras.Input((4,)), _LastPositiveSum()])
+    model.compile(
+        optimizer="sgd", loss="mse", jit_compile=False, steps_per_execution=2
+    )
+    # Only process 0 assigns.
+    value = 1.0 if rank == 0 else -2.0
+    x = np.full((2 * PER_PROCESS_BATCH, 4), value, "float32")
+    y = np.zeros((2 * PER_PROCESS_BATCH, 1), "float32")
+    model.fit(x, y, batch_size=PER_PROCESS_BATCH, epochs=1, verbose=0)
+    return {
+        "last": model.layers[0].last.numpy(),
+        "weights": _flat_weights(model),
+    }
+
+
+def _conditional_state_worker(rank, assigning_rank):
+    model = keras.Sequential([keras.Input((4,)), _CountPositive()])
+    model.compile(optimizer="sgd", loss="mse", jit_compile=False)
+    # Only one process assigns the count.
+    value = 1.0 if rank == int(assigning_rank) else -2.0
+    x = np.full((PER_PROCESS_BATCH, 4), value, "float32")
+    y = np.zeros((PER_PROCESS_BATCH, 1), "float32")
+    model.fit(x, y, batch_size=PER_PROCESS_BATCH, epochs=3, verbose=0)
+    return {
+        "count": model.layers[0].count.numpy(),
+        "weights": _flat_weights(model),
+    }
+
+
 def _worker(out_dir, kind, *args):
     keras.distribution.initialize()
     if kind == "model_parallel":
@@ -350,6 +407,18 @@ def _worker(out_dir, kind, *args):
         return
     if kind == "metrics":
         np.savez(os.path.join(out_dir, f"{rank}.npz"), **_metrics_worker(rank))
+        return
+    if kind == "overwritten_state":
+        np.savez(
+            os.path.join(out_dir, f"{rank}.npz"),
+            **_overwritten_state_worker(rank),
+        )
+        return
+    if kind == "conditional_state":
+        np.savez(
+            os.path.join(out_dir, f"{rank}.npz"),
+            **_conditional_state_worker(rank, *args),
+        )
         return
     x, y = _data()
     if kind not in (
@@ -826,6 +895,22 @@ class DataParallelTest(testing.TestCase):
                 )
                 # The OR of one True and one False.
                 self.assertEqual(result[f"{source}_bool_mean"], 1)
+
+    @parameterized.parameters(0, 1)
+    def test_state_assigned_on_one_process(self, assigning_rank):
+        results = self._run_workers("conditional_state", str(assigning_rank))
+        for result in results:
+            # Each step averages one increment with the other's zero.
+            self.assertAllEqual(result["count"], 1.5)
+        self.assertAllEqual(results[0]["weights"], results[1]["weights"])
+
+    def test_state_overwritten_on_one_process(self):
+        results = self._run_workers("overwritten_state")
+        batch_sum = 4.0 * PER_PROCESS_BATCH
+        for result in results:
+            # Process 1 carries the first step's mean into the second.
+            self.assertAllEqual(result["last"], 0.75 * batch_sum)
+        self.assertAllEqual(results[0]["weights"], results[1]["weights"])
 
     def test_stop_on_one_process(self):
         results = self._run_workers("stop")

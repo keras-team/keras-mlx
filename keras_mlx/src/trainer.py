@@ -25,6 +25,7 @@ from keras_mlx.src import distribution_lib
 from keras_mlx.src.ops.core import UnboundedLoopError
 from keras_mlx.src.ops.core import convert_to_numpy
 from keras_mlx.src.ops.core import convert_to_tensor
+from keras_mlx.src.random import in_compiled_step
 from keras_mlx.src.random import tracing_compiled_step
 
 
@@ -361,6 +362,12 @@ class Trainer(BaseTrainer):
         if group is not None:
             # Average the float state the step assigned, like the
             # BatchNormalization moving mean, so the replicas stay equal.
+            if assigned and not in_compiled_step():
+                # Eager control flow can assign on some processes only. All
+                # must send the same arrays, so take what any of them assigned.
+                assigned = distribution_lib.all_sum(
+                    mx.array(assigned), group
+                ).tolist()
             floats = [
                 i
                 for i, v in enumerate(non_trainable_variables)
@@ -383,6 +390,10 @@ class Trainer(BaseTrainer):
             optimizer_variables,
             metrics_variables,
         )
+        if group is not None and not in_compiled_step():
+            # With `steps_per_execution > 1` the next step can drop this
+            # one's collectives on a process that overwrites its state.
+            mx.eval(state)
         return logs, state
 
     def test_step(self, state, data):

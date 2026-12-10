@@ -36,12 +36,15 @@ def tracing_compiled_step():
         global_state.set_global_attribute(_TRACING_COMPILED_STEP, previous)
 
 
+def in_compiled_step():
+    """Return whether the trainer is tracing a compiled step."""
+    return bool(global_state.get_global_attribute(_TRACING_COMPILED_STEP))
+
+
 def mlx_draw_seed(seed):
     if isinstance(seed, mx.array):
         return seed
-    if seed is None and global_state.get_global_attribute(
-        _TRACING_COMPILED_STEP
-    ):
+    if seed is None and in_compiled_step():
         # Unseeded draws would be baked into the compiled step as constants.
         raise ValueError(
             "[MLX RNG] When compiling a function with `mx.compile`, "
