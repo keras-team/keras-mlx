@@ -413,16 +413,8 @@ def bitwise_left_shift(x, y):
     return _shift(mx.left_shift, x, y)
 
 
-def left_shift(x, y):
-    return bitwise_left_shift(x, y)
-
-
 def bitwise_right_shift(x, y):
     return _shift(mx.right_shift, x, y)
-
-
-def right_shift(x, y):
-    return bitwise_right_shift(x, y)
 
 
 def bincount(x, weights=None, minlength=0, sparse=False):
