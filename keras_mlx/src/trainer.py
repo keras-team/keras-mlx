@@ -1,3 +1,4 @@
+import contextlib
 import itertools
 import warnings
 import weakref
@@ -11,6 +12,7 @@ from keras.src import optimizers as optimizers_module
 from keras.src import tree
 from keras.src.backend import config
 from keras.src.backend.common.stateless_scope import StatelessScope
+from keras.src.backend.common.symbolic_scope import in_symbolic_scope
 from keras.src.distribution.distribution_lib import DataParallel
 from keras.src.distribution.distribution_lib import ModelParallel
 from keras.src.distribution.distribution_lib import distribution
@@ -27,6 +29,7 @@ from keras_mlx.src.ops.core import convert_to_numpy
 from keras_mlx.src.ops.core import convert_to_tensor
 from keras_mlx.src.random import in_compiled_step
 from keras_mlx.src.random import tracing_compiled_step
+from keras_mlx.src.variable import tile_shapes
 
 
 def _replica_group():
@@ -68,6 +71,67 @@ def _combine(value, aggregation, group, dist):
         total = total / num_shards
     # The cast makes a bool the OR of the processes.
     return total.astype(value.dtype)
+
+
+# Optimizers that update each element on its own, so they can update tiles.
+_ELEMENTWISE_OPTIMIZERS = (
+    optimizers_module.Adadelta,
+    optimizers_module.Adagrad,
+    optimizers_module.Adam,
+    optimizers_module.Adamax,
+    optimizers_module.AdamW,
+    optimizers_module.Ftrl,
+    optimizers_module.Lion,
+    optimizers_module.Nadam,
+    optimizers_module.RMSprop,
+    optimizers_module.ScheduleFreeAdamW,
+    optimizers_module.SGD,
+)
+
+
+def _state_values(variables, tiles):
+    """Return the values for a step, with sharded ones as tiles if `tiles`."""
+    if tiles:
+        return [
+            v.value if v._shard is None else v._local_value for v in variables
+        ]
+    values = [v.value for v in variables]
+    gathered = [
+        value for v, value in zip(variables, values) if v._shard is not None
+    ]
+    if gathered:
+        # Gather now, so every process runs the collectives in this order.
+        mx.eval(gathered)
+    return values
+
+
+def _gather(variables, tiles, after):
+    """Return the whole values of `variables` from the train step's tiles.
+
+    Each gather waits for `after` and the gather before it, so every process
+    runs them in the same order. Also returns the last gather, or `after`.
+    """
+    values = []
+    for v, value in zip(variables, tiles):
+        if v._shard is not None:
+            value = v._shard.gather(mx.depends(value, after))
+            after = value
+        values.append(value)
+    return values, after
+
+
+def _after(values, gathered):
+    """Return `values` computed after `gathered`."""
+    # One node per array, since one node with n outputs costs n**2.
+    return [mx.depends(value, gathered) for value in values]
+
+
+def _to_tiles(variables, values):
+    """Return `values` with those of sharded variables cut to this tile."""
+    return [
+        value if v._shard is None else v._shard.local(value)
+        for v, value in zip(variables, values)
+    ]
 
 
 # Arrays layers picked up in a trace, global since layers can be shared.
@@ -122,6 +186,14 @@ class Trainer(BaseTrainer):
         self._broadcast_optimizer = None
         self._broadcast_optimizer_count = 0
 
+    def _has_sharded_variables(self):
+        """Return whether a model or optimizer variable is sharded."""
+        # Not cached, since layers added later can bring sharded variables.
+        return any(
+            v._shard is not None
+            for v in self.variables + self.optimizer.variables
+        )
+
     def state_sync(self):
         if not getattr(self, "_mlx_state", None) or self._state_synced:
             return
@@ -130,17 +202,26 @@ class Trainer(BaseTrainer):
         non_trainable_variables = self._mlx_state.non_trainable_variables
         optimizer_variables = self._mlx_state.optimizer_variables
         metrics_variables = self._mlx_state.metrics_variables
+        # Only the train step has optimizer state, and its state holds tiles.
+        tiles = optimizer_variables is not None
+
+        def assign(variable, value):
+            if tiles and variable._shard is not None:
+                variable._assign_local(value)
+            else:
+                variable.assign(value)
+
         if trainable_variables:
             for ref_v, v in zip(self.trainable_variables, trainable_variables):
-                ref_v.assign(v)
+                assign(ref_v, v)
         if non_trainable_variables:
             for ref_v, v in zip(
                 self.non_trainable_variables, non_trainable_variables
             ):
-                ref_v.assign(v)
+                assign(ref_v, v)
         if optimizer_variables:
             for ref_v, v in zip(self.optimizer.variables, optimizer_variables):
-                ref_v.assign(v)
+                assign(ref_v, v)
         if metrics_variables:
             for ref_v, v in zip(self.metrics_variables, metrics_variables):
                 ref_v.assign(v)
@@ -154,13 +235,16 @@ class Trainer(BaseTrainer):
         metrics_variables=False,
         purge_model_variables=False,
     ):
+        # The train step takes sharded variables as tiles and gathers them
+        # itself. The other steps take whole values, gathered here once.
+        tiles = optimizer_variables
         state = []
         if trainable_variables:
-            state.append([v.value for v in self.trainable_variables])
+            state.append(_state_values(self.trainable_variables, tiles))
         if non_trainable_variables:
-            state.append([v.value for v in self.non_trainable_variables])
+            state.append(_state_values(self.non_trainable_variables, tiles))
         if optimizer_variables:
-            state.append([v.value for v in self.optimizer.variables])
+            state.append(_state_values(self.optimizer.variables, tiles))
         if metrics_variables:
             state.append([v.value for v in self.metrics_variables])
         if purge_model_variables:
@@ -248,7 +332,14 @@ class Trainer(BaseTrainer):
         unscaled_loss = loss
         if training and self.optimizer is not None:
             # Scale loss with a StatelessScope, to use an update scale variable.
-            mapping = list(zip(self.optimizer.variables, optimizer_variables))
+            # `scale_loss` reads only scalars. Sharded slots are tiles here.
+            mapping = [
+                (ref_v, v)
+                for ref_v, v in zip(
+                    self.optimizer.variables, optimizer_variables
+                )
+                if ref_v._shard is None
+            ]
             with StatelessScope(state_mapping=mapping):
                 loss = self.optimizer.scale_loss(loss)
 
@@ -295,6 +386,23 @@ class Trainer(BaseTrainer):
         x, y, sample_weight = data_adapter_utils.unpack_x_y_sample_weight(data)
         group = _replica_group()
         assigned = []
+        sharded = group is not None and self._has_sharded_variables()
+        if sharded:
+            # The state holds tiles. The forward pass needs whole values.
+            tiles = trainable_variables
+            non_trainable_tiles = non_trainable_variables
+            # After the incoming state, so a queued step gathers after the
+            # collectives of the step before it.
+            trainable_variables, gathered = _gather(
+                self.trainable_variables, tiles, tree.flatten(state)
+            )
+            non_trainable_variables, gathered = _gather(
+                self.non_trainable_variables, non_trainable_tiles, gathered
+            )
+            if not in_compiled_step():
+                # An eager step can branch on local data and skip a gather, so
+                # run them all now, in the same order on every process.
+                mx.eval(trainable_variables, non_trainable_variables)
 
         def loss_and_updates(trainable, non_trainable, *args, **kwargs):
             outputs = self.compute_loss_and_updates(
@@ -333,14 +441,22 @@ class Trainer(BaseTrainer):
                 optimizer_variables=optimizer_variables,
             )
             if group is not None:
+                if sharded:
+                    # The gradient of an unused weight skips the gathers.
+                    grads = _after(grads, gathered)
                 grads = average_gradients(grads, group)
+            if sharded:
+                # The optimizer updates this process's tiles.
+                grads = _to_tiles(self.trainable_variables, grads)
+                trainable_variables = tiles
 
-            (
-                trainable_variables,
-                optimizer_variables,
-            ) = self.optimizer.stateless_apply(
-                optimizer_variables, grads, trainable_variables
-            )
+            with tile_shapes() if sharded else contextlib.nullcontext():
+                (
+                    trainable_variables,
+                    optimizer_variables,
+                ) = self.optimizer.stateless_apply(
+                    optimizer_variables, grads, trainable_variables
+                )
         else:
             (
                 loss,
@@ -373,16 +489,33 @@ class Trainer(BaseTrainer):
                 for i, v in enumerate(non_trainable_variables)
                 if assigned[i] and mx.issubdtype(v.dtype, mx.floating)
             ]
-            averaged = average_gradients(
-                [non_trainable_variables[i] for i in floats], group
-            )
+            averaged = [non_trainable_variables[i] for i in floats]
+            if sharded:
+                averaged = _after(averaged, gathered)
+            averaged = average_gradients(averaged, group)
             non_trainable_variables = list(non_trainable_variables)
             for i, value in zip(floats, averaged):
                 non_trainable_variables[i] = value
 
+        if sharded:
+            # The variables the step did not assign keep their tile.
+            new_tiles = _to_tiles(
+                self.non_trainable_variables, non_trainable_variables
+            )
+            non_trainable_variables = [
+                new if changed else old
+                for new, old, changed in zip(
+                    new_tiles, non_trainable_tiles, assigned
+                )
+            ]
+
         logs, metrics_variables = self._update_metrics_variables(
             metrics_variables, unscaled_loss, x, y, y_pred, sample_weight
         )
+        if sharded:
+            # mx.compile drops a gather no output uses, and the other
+            # processes would wait for it. The iteration count is always here.
+            optimizer_variables = _after(optimizer_variables, gathered)
 
         state = (
             trainable_variables,
@@ -444,7 +577,8 @@ class Trainer(BaseTrainer):
 
     def get_metrics_result(self):
         group = _replica_group()
-        if group is None:
+        # Building the metrics needs only shapes, so skip the collective.
+        if group is None or in_symbolic_scope():
             return super().get_metrics_result()
         dist = distribution()
         values = [
@@ -455,6 +589,89 @@ class Trainer(BaseTrainer):
             state_mapping=list(zip(self.metrics_variables, values))
         ):
             return super().get_metrics_result()
+
+    def _check_sharded_metrics(self):
+        # Runs before any collective, so every process raises the same error.
+        sharded = [
+            v.path for v in self.metrics_variables if v._shard is not None
+        ]
+        if sharded:
+            # A gather would mix the tiles of processes that read other data.
+            raise NotImplementedError(
+                "Metric variables cannot be sharded on the MLX backend. "
+                f"Received: paths={sharded}"
+            )
+
+    def _check_sharded_training(self):
+        """Raise if the train step cannot update the sharded variables."""
+        optimizer = self.optimizer
+        step = getattr(self.train_step, "__func__", None)
+        if step is not Trainer.train_step:
+            # A custom step would get tiles in its state.
+            raise NotImplementedError(
+                "A custom `train_step` cannot train sharded variables on the "
+                "MLX backend. "
+                f"Received: train_step={type(self).__name__}.train_step"
+            )
+        if isinstance(optimizer, optimizers_module.LossScaleOptimizer):
+            raise NotImplementedError(
+                "Training sharded variables on the MLX backend does not "
+                "support `LossScaleOptimizer`, which `compile()` adds under "
+                "mixed precision policies such as `mixed_float16`. "
+                f"Received: optimizer={type(optimizer).__name__}"
+            )
+        # The optimizer updates tiles, so it cannot use whole tensors.
+        if type(optimizer) not in _ELEMENTWISE_OPTIMIZERS:
+            raise NotImplementedError(
+                "Training sharded variables on the MLX backend needs a "
+                "built-in optimizer that updates each element on its own, "
+                "such as `SGD` or `Adam`. "
+                f"Received: optimizer={type(optimizer).__name__}"
+            )
+        # A slot copies the layout of its variable, so only a variable built
+        # outside the distribution can have a slot sharded another way.
+        if any(v._shard is not None for v in optimizer.variables):
+            whole = [
+                v.path for v in self.trainable_variables if v._layout is None
+            ]
+            if whole:
+                raise NotImplementedError(
+                    "Sharded optimizer variables on the MLX backend need every "
+                    "layer built inside the distribution scope, so the "
+                    "optimizer variables copy the layouts of the model "
+                    f"variables. Received: paths={whole}"
+                )
+
+    def _check_sharded_scope(self):
+        """Raise when sharded variables cannot train, before any gather."""
+        if not self._has_sharded_variables():
+            return
+        if distribution() is None:
+            # Without it the step would not average the gradients.
+            raise ValueError(
+                "A model with sharded variables must train inside the "
+                "scope of the distribution that sharded them. "
+                "Received: distribution=None"
+            )
+        self._check_sharded_training()
+
+    def _check_sharded_options(self):
+        # Options and constraints can change after the train function is made.
+        for option in ("clipnorm", "global_clipnorm"):
+            value = getattr(self.optimizer, option)
+            if value:
+                raise NotImplementedError(
+                    f"`{option}` cannot be used when training sharded "
+                    "variables on the MLX backend. "
+                    f"Received: {option}={value}"
+                )
+        for v in self.trainable_variables:
+            if v._shard is not None and v.constraint is not None:
+                raise NotImplementedError(
+                    "Constraints on sharded variables are not supported on "
+                    f"the MLX backend. Received: path={v.path}, "
+                    f"constraint={v.constraint}"
+                )
 
     def _broadcast_weights(self, optimizer=False):
         # Start every replica from the weights of process 0. A model built
@@ -480,9 +697,14 @@ class Trainer(BaseTrainer):
             self._broadcast_optimizer_count = count
             variables += self.optimizer.variables
         for v in variables:
-            v.assign(distribution_lib.broadcast(v.value, group))
+            if v._shard is None:
+                v.assign(distribution_lib.broadcast(v.value, group))
+            elif v._shard.replicas > 1:
+                # The gather reads each tile from its first holder, so the
+                # other holders of the tile take its values.
+                v.assign(v.value)
         # Run the collectives now, while every process is here.
-        mx.eval([v.value for v in variables])
+        mx.eval(_state_values(variables, tiles=True))
 
     def _make_function(self, step_function, concatenate_outputs=False):
         if self.steps_per_execution > 1:
@@ -593,6 +815,11 @@ class Trainer(BaseTrainer):
         return compiled_step
 
     def make_train_function(self, force=False):
+        # Checked on every call, since layers can be added after a step.
+        self._check_sharded_metrics()
+        if self._has_sharded_variables():
+            self._check_sharded_scope()
+            self._check_sharded_options()
         self._broadcast_weights(optimizer=True)
         if self.train_function is not None and not force:
             return
@@ -602,6 +829,7 @@ class Trainer(BaseTrainer):
         self.train_function = step_function
 
     def make_test_function(self, force=False):
+        self._check_sharded_metrics()
         self._broadcast_weights()
         if self.test_function is not None and not force:
             return
@@ -684,6 +912,8 @@ class Trainer(BaseTrainer):
             steps_per_execution=self.steps_per_execution,
         )
 
+        # Some optimizers read the weights when they build.
+        self._check_sharded_scope()
         self._symbolic_build(iterator=epoch_iterator)
         epoch_iterator.reset()
         # Set after the build, so building runs no collective.
@@ -982,6 +1212,17 @@ class Trainer(BaseTrainer):
         self.stop_predicting = False
         callbacks.on_predict_begin()
 
+        def get_state():
+            state = self._get_mlx_state(
+                trainable_variables=True,
+                non_trainable_variables=True,
+            )
+            self._purge_model_variables(non_trainable_variables=True)
+            # The finally sync restores these if a step raises.
+            self._mlx_state = _State(non_trainable_variables=state[1])
+            self._state_synced = False
+            return state
+
         self._state_synced = True
         outputs = None
         non_trainable_variables = None
@@ -991,18 +1232,7 @@ class Trainer(BaseTrainer):
                     callbacks.on_predict_batch_begin(begin_step)
                     if self._state_synced:
                         # The state may have been synced by a callback.
-                        state = self._get_mlx_state(
-                            trainable_variables=True,
-                            non_trainable_variables=True,
-                        )
-                        self._purge_model_variables(
-                            non_trainable_variables=True
-                        )
-                        # The finally sync restores these if a step raises.
-                        self._mlx_state = _State(
-                            non_trainable_variables=state[1]
-                        )
-                        self._state_synced = False
+                        state = get_state()
                     batch_outputs, state = self.predict_function(
                         state, iter(data)
                     )
@@ -1020,11 +1250,25 @@ class Trainer(BaseTrainer):
                     )
                     if self.stop_predicting:
                         break
+            if outputs is None and any(
+                v._shard is not None for v in self.variables
+            ):
+                # A process with no batch gathers the sharded variables where
+                # the others did for their first batch.
+                self._get_mlx_state(
+                    trainable_variables=True, non_trainable_variables=True
+                )
         finally:
             # Reattach the purged variables even if a step or callback raises.
             self.state_sync()
             self._mlx_state = None
+        # Every process runs the callbacks, which can gather the variables.
         callbacks.on_predict_end()
+        if outputs is None:
+            raise ValueError(
+                "`predict()` ran no batches. The input must have at least "
+                "one batch on every process."
+            )
         # np.concatenate cannot read bfloat16 mx arrays, so convert first.
         outputs = tree.map_structure(convert_to_numpy, outputs)
         return tree.map_structure_up_to(batch_outputs, np.concatenate, outputs)
@@ -1056,6 +1300,7 @@ class Trainer(BaseTrainer):
             )
             yield _data_to_mlx(packed_data)
 
+        self._check_sharded_scope()
         # Maybe build model
         self._symbolic_build(data_batch=next(data()))
         self.make_train_function()
@@ -1131,6 +1376,8 @@ class Trainer(BaseTrainer):
             metrics_variables=metrics_variables,
         )
         self.state_sync()
+        # It holds the gathered sharded variables.
+        self._mlx_state = None
 
         logs = pythonify_logs(logs)
         if return_dict:
@@ -1163,9 +1410,34 @@ class Trainer(BaseTrainer):
             non_trainable_variables=non_trainable_variables
         )
         self.state_sync()
+        # It holds the gathered sharded variables.
+        self._mlx_state = None
         # Copy so the user's numpy array never shares a buffer with mlx.
         batch_outputs = tree.map_structure(convert_to_numpy, batch_outputs)
         return batch_outputs
+
+    def _check_quantize_args(self, mode, compute_dtype):
+        super()._check_quantize_args(mode, compute_dtype)
+        if mode != "ternary":
+            return
+        from keras.src.layers import TernaryDense
+
+        # Its quantizer packs `kernel._value`, the local tile when sharded.
+        sharded = [
+            layer.path
+            for layer in self._flatten_layers()
+            if isinstance(layer, TernaryDense)
+            # An unbuilt layer has no kernel yet.
+            and layer.built
+            and not layer._is_quantized
+            and layer._kernel._shard is not None
+        ]
+        if sharded:
+            raise NotImplementedError(
+                "`TernaryDense` layers with a sharded kernel cannot be "
+                "quantized on the MLX backend. "
+                f"Received: paths={sharded}"
+            )
 
 
 class MLXEpochIterator(EpochIterator):
