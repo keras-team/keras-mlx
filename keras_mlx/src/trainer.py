@@ -11,6 +11,7 @@ from keras.src import optimizers as optimizers_module
 from keras.src import tree
 from keras.src.backend import config
 from keras.src.backend.common.stateless_scope import StatelessScope
+from keras.src.backend.common.symbolic_scope import in_symbolic_scope
 from keras.src.distribution.distribution_lib import DataParallel
 from keras.src.distribution.distribution_lib import ModelParallel
 from keras.src.distribution.distribution_lib import distribution
@@ -444,7 +445,8 @@ class Trainer(BaseTrainer):
 
     def get_metrics_result(self):
         group = _replica_group()
-        if group is None:
+        # Building the metrics needs only shapes, so skip the collective.
+        if group is None or in_symbolic_scope():
             return super().get_metrics_result()
         dist = distribution()
         values = [
@@ -460,6 +462,17 @@ class Trainer(BaseTrainer):
         # Start every replica from the weights of process 0. A model built
         # after an earlier call has more weights, so they go out again.
         group = _replica_group()
+        # Check before any collective, so every process raises the same error.
+        variables = self.variables + self.metrics_variables
+        # Models that were never compiled have no optimizer.
+        if getattr(self, "optimizer", None) is not None:
+            variables += self.optimizer.variables
+        sharded = [v.path for v in variables if v._shard is not None]
+        if sharded:
+            raise NotImplementedError(
+                "`fit()`, `evaluate()` and `predict()` do not support sharded "
+                f"variables on the MLX backend yet. Received: paths={sharded}"
+            )
         if group is None:
             return
         variables = self.trainable_variables + self.non_trainable_variables
@@ -1166,6 +1179,29 @@ class Trainer(BaseTrainer):
         # Copy so the user's numpy array never shares a buffer with mlx.
         batch_outputs = tree.map_structure(convert_to_numpy, batch_outputs)
         return batch_outputs
+
+    def _check_quantize_args(self, mode, compute_dtype):
+        super()._check_quantize_args(mode, compute_dtype)
+        if mode != "ternary":
+            return
+        from keras.src.layers import TernaryDense
+
+        # Its quantizer packs `kernel._value`, the local tile when sharded.
+        sharded = [
+            layer.path
+            for layer in self._flatten_layers()
+            if isinstance(layer, TernaryDense)
+            # An unbuilt layer has no kernel yet.
+            and layer.built
+            and not layer._is_quantized
+            and layer._kernel._shard is not None
+        ]
+        if sharded:
+            raise NotImplementedError(
+                "`TernaryDense` layers with a sharded kernel cannot be "
+                "quantized on the MLX backend. "
+                f"Received: paths={sharded}"
+            )
 
 
 class MLXEpochIterator(EpochIterator):
