@@ -383,6 +383,9 @@ def _conditional_state_worker(rank, assigning_rank):
 
 
 def _worker(out_dir, kind, *args):
+    if "KERAS_MLX_TEST_CPU_WORKERS" in os.environ:
+        # Several processes on a hosted runner's GPU hit Metal timeouts.
+        mx.set_default_device(mx.cpu)
     keras.distribution.initialize()
     if kind == "model_parallel":
         results = _model_parallel_worker(*args)
