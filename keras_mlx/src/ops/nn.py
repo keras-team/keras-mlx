@@ -141,7 +141,8 @@ def log_sigmoid(x):
 
 def leaky_relu(x, negative_slope=0.2):
     x = promote_to_float(x)
-    return nn.leaky_relu(x, negative_slope=negative_slope)
+    # nn.leaky_relu takes a maximum, which is wrong for a slope above 1.
+    return mx.where(x >= 0, x, negative_slope * x)
 
 
 def hard_sigmoid(x):
