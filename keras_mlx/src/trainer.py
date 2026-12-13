@@ -211,7 +211,9 @@ class Trainer(BaseTrainer):
             variables += self.metrics_variables
         for v in variables:
             v._value = None
-            v._initializer = _held_by_trainer
+            # A variable deferred inside a scope keeps its own initializer.
+            if v._initializer is None:
+                v._initializer = _held_by_trainer
 
     def compute_loss_and_updates(
         self,

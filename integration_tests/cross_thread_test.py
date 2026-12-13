@@ -222,6 +222,12 @@ class CrossThreadTest(testing.TestCase):
             model.predict_on_batch(np.ones((1, 4), "float32"))
         self.assertLen(model.weights, 4)
 
+    def test_purge_keeps_a_deferred_initializer(self):
+        model = keras.Sequential([keras.layers.BatchNormalization()])
+        with keras.StatelessScope():
+            model.predict(np.ones((1, 4), "float32"), verbose=0)
+        self.assertLen(model.weights, 4)
+
     def test_draw_waits_for_another_thread_to_evaluate(self):
         seed_generator = _PausingSeedGenerator()
 
