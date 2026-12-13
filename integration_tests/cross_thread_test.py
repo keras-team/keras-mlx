@@ -1,6 +1,8 @@
 """Tests arrays that cross threads, as in data pipeline workers."""
 
+import os
 import threading
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
@@ -11,6 +13,7 @@ from absl.testing import parameterized
 
 import keras
 from keras.src import testing
+from keras.src.utils.grain_utils import make_batch
 from keras.src.utils.module_utils import grain
 from keras_mlx.src import random as mlx_random
 
@@ -49,13 +52,13 @@ class _Dataset(keras.utils.PyDataset):
         return self.fn(X[i * 4 : (i + 1) * 4]), Y[i * 4 : (i + 1) * 4]
 
 
-def _grain_dataset(fn):
+def _grain_dataset(fn, batch_fn=None):
     # Grain runs the map on its prefetch threads.
     return (
         grain.MapDataset.source(list(range(16)))
         .map(lambda i: (fn(X[i]), Y[i]))
         .to_iter_dataset(grain.ReadOptions(num_threads=4))
-        .batch(4)
+        .batch(4, batch_fn=batch_fn)
     )
 
 
@@ -68,6 +71,41 @@ def _flip_to_numpy(calls):
         return output
 
     return flip, fn
+
+
+class _ToNumpy(keras.layers.Layer):
+    def call(self, x):
+        return keras.ops.convert_to_numpy(x)
+
+
+def _lazy_batches():
+    return _Dataset(lambda x: keras.ops.convert_to_tensor(x) * 2)
+
+
+def _lazy_kernel_in_layer():
+    dense = keras.layers.Dense(2)
+    dense.build((None, 4, 4, 3))
+    dense.kernel.assign(dense.kernel * 2)
+    return _Dataset(lambda x: keras.ops.convert_to_numpy(dense(x)))
+
+
+def _explained_in_layer():
+    lazy = keras.ops.ones((4, 4, 4, 3)) * 2
+    layer = _ToNumpy()
+    return _Dataset(lambda x: layer(lazy))
+
+
+class _SecondBatchFails(_Dataset):
+    # Keras drains this batch from the worker queue when the epoch resets.
+    def __getitem__(self, i):
+        if i == 1:
+            np.asarray(self.fn(X[:4]))
+        return X[i * 4 : (i + 1) * 4], Y[i * 4 : (i + 1) * 4]
+
+
+def _second_batch_fails():
+    lazy = keras.ops.ones((4, 4, 4, 3)) * 2
+    return _SecondBatchFails(lambda x: x + lazy)
 
 
 class _PausingSeedGenerator(keras.random.SeedGenerator):
@@ -296,3 +334,125 @@ class CrossThreadTest(testing.TestCase):
         self.assertAllEqual(seed_generator.state, [5, 1])
         keras.random.uniform((1,), seed=seed_generator)
         self.assertAllEqual(seed_generator.state, [5, 2])
+
+    def enableTracebackFiltering(self):
+        keras.config.enable_traceback_filtering()
+        self.addCleanup(keras.config.disable_traceback_filtering)
+
+    @parameterized.named_parameters(
+        ("lazy_batches", _lazy_batches),
+        ("lazy_kernel_in_layer", _lazy_kernel_in_layer),
+        ("explained_in_layer", _explained_in_layer),
+        ("second_batch_fails", _second_batch_fails),
+    )
+    def test_fit_raises(self, make_dataset):
+        with self.assertRaises(RuntimeError) as context:
+            _model().fit(make_dataset(), shuffle=False, verbose=0)
+        message = str(context.exception)
+        self.assertEqual(message.count("thread that built it"), 1)
+        self.assertEqual(message.count("data pipeline workers"), 1)
+
+    def test_error_keeps_worker_traceback(self):
+        self.enableTracebackFiltering()
+        # assertRaises drops the traceback.
+        frames = []
+        try:
+            _model().fit(_second_batch_fails(), shuffle=False, verbose=0)
+        except RuntimeError as e:
+            self.assertIn("data pipeline", str(e))
+            frames = traceback.extract_tb(e.__traceback__)
+        self.assertIn("__getitem__", [frame.name for frame in frames])
+
+    @parameterized.named_parameters(
+        # The adapter reads the first batches when it is built.
+        ("samples", None),
+        # image_dataset_from_directory with Grain batches the same way.
+        ("batches", make_batch),
+    )
+    @pytest.mark.skipif(not grain.available, reason="Needs grain.")
+    def test_fit_on_lazy_grain_raises(self, batch_fn):
+        dataset = _grain_dataset(
+            lambda x: keras.ops.convert_to_tensor(x) * 2, batch_fn
+        )
+        with self.assertRaisesRegex(RuntimeError, "data pipeline workers"):
+            _model().fit(dataset, verbose=0)
+
+    @parameterized.named_parameters(
+        ("unfiltered", False),
+        ("filtered", True),
+    )
+    def test_building_a_model_raises(self, filtering):
+        if filtering:
+            self.enableTracebackFiltering()
+        lazy = _run_in_thread(lambda: keras.ops.ones((3,)) * 2)
+
+        class Model(keras.Model):
+            def __init__(self):
+                super().__init__()
+                self.dense = keras.layers.Dense(1)
+
+            def call(self, x):
+                keras.ops.convert_to_numpy(lazy)
+                return self.dense(x)
+
+        model = Model()
+        model.compile("sgd", "mse")
+        with self.assertRaises(RuntimeError) as context:
+            model.fit(X.reshape((16, -1)), Y, verbose=0)
+        message = str(context.exception)
+        self.assertIn("Unable to automatically build the model", message)
+        self.assertEqual(message.count("thread that built it"), 1)
+
+    @parameterized.named_parameters(
+        ("fit", lambda model, x: model.fit(x, Y, verbose=0)),
+        ("evaluate", lambda model, x: model.evaluate(x, Y, verbose=0)),
+        ("predict", lambda model, x: model.predict(x, verbose=0)),
+        ("train_on_batch", lambda model, x: model.train_on_batch(x, Y)),
+        ("test_on_batch", lambda model, x: model.test_on_batch(x, Y)),
+        ("predict_on_batch", lambda model, x: model.predict_on_batch(x)),
+    )
+    def test_lazy_inputs_from_another_thread_raise(self, run):
+        x = _run_in_thread(lambda: keras.ops.ones((16, 4, 4, 3)) * 2)
+        with self.assertRaisesRegex(RuntimeError, "thread that built it") as c:
+            run(_model(), x)
+        self.assertNotIn("data pipeline", str(c.exception))
+
+    def test_convert_to_numpy_on_lazy_array_from_another_thread_raises(self):
+        x = _run_in_thread(lambda: keras.ops.ones(()) * 2)
+        with self.assertRaisesRegex(RuntimeError, "thread that built it"):
+            keras.ops.convert_to_numpy(x)
+
+    def test_other_errors_pass_through(self):
+        path = os.path.join(self.get_temp_dir(), "missing.npy")
+        with self.assertRaises(RuntimeError) as expected:
+            mx.load(path)
+        with self.assertRaises(RuntimeError) as context:
+            _model().fit(_Dataset(lambda x: mx.load(path)), verbose=0)
+        self.assertEqual(str(context.exception), str(expected.exception))
+
+    def test_errors_with_array_args_pass_through(self):
+        def fail(x):
+            raise RuntimeError("bad sample", keras.ops.ones((2,)) * 3)
+
+        with self.assertRaises(RuntimeError) as context:
+            _model().fit(_Dataset(fail), verbose=0)
+        self.assertEqual(context.exception.args[0], "bad sample")
+
+    def test_callback_errors_pass_through(self):
+        lazy = _run_in_thread(lambda: keras.ops.ones((3,)) * 2)
+        callback = keras.callbacks.LambdaCallback(
+            on_train_batch_end=lambda batch, logs: np.asarray(lazy)
+        )
+        with self.assertRaisesRegex(RuntimeError, "no Stream") as context:
+            _model().fit(X, Y, callbacks=[callback], verbose=0)
+        self.assertNotIn("thread that built it", str(context.exception))
+
+    def test_adapted_layer_evaluated_on_main_works_in_workers(self):
+        # Follows the advice in the error.
+        normalization = keras.layers.Normalization()
+        normalization.adapt(X)
+        keras.ops.convert_to_numpy(normalization(X[:1]))
+        dataset = _Dataset(
+            lambda x: keras.ops.convert_to_numpy(normalization(x))
+        )
+        _model().fit(dataset, verbose=0)

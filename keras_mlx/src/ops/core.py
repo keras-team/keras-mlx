@@ -1,5 +1,7 @@
 import builtins
+import contextlib
 import functools
+import re
 import warnings
 
 import ml_dtypes
@@ -286,15 +288,57 @@ def convert_to_tensors(*xs):
     return ys
 
 
+_STREAM_ERROR = re.compile(
+    r"There is no Stream\(\w+, \d+\) in current thread\."
+)
+_CROSS_THREAD = (
+    "MLX evaluates an array only on the thread that built it, so the array "
+    "was likely built on another thread."
+)
+DATA_PIPELINE_ADVICE = (
+    "Return NumPy arrays from data pipeline workers, and evaluate adapted "
+    "layers on the main thread first, for example with "
+    "`keras.ops.convert_to_numpy(layer(x))`."
+)
+
+
+@contextlib.contextmanager
+def explain_cross_thread_errors(advice=None):
+    """Explain the MLX error for an array built on another thread."""
+    try:
+        yield
+    except RuntimeError as e:
+        # Formatting another arg can evaluate a lazy array on this thread.
+        if len(e.args) != 1 or not isinstance(e.args[0], str):
+            raise
+        message = e.args[0]
+        match = _STREAM_ERROR.search(message)
+        if match is None:
+            raise
+        end = match.end()
+        missing = []
+        if _CROSS_THREAD in message:
+            end = message.index(_CROSS_THREAD) + len(_CROSS_THREAD)
+        else:
+            missing.append(_CROSS_THREAD)
+        if advice and advice not in message:
+            missing.append(advice)
+        if not missing:
+            raise
+        message = f"{message[:end]} {' '.join(missing)}{message[end:]}"
+        raise RuntimeError(message).with_traceback(e.__traceback__) from None
+
+
 def convert_to_numpy(x):
     # Copies, so the result never shares a buffer with mlx.
-    if isinstance(x, mx.array):
-        if x.dtype == mx.bfloat16:
-            # mlx currently has an error passing bfloat16 array to numpy
-            # upcast to float32 then downcast to bfloat16
-            return np.array(x.astype(mx.float32)).astype(ml_dtypes.bfloat16)
-    # np.array evaluates through the buffer protocol, no eval needed.
-    return np.array(x)
+    with explain_cross_thread_errors():
+        if isinstance(x, mx.array):
+            if x.dtype == mx.bfloat16:
+                # mlx currently has an error passing bfloat16 array to numpy
+                # upcast to float32 then downcast to bfloat16
+                return np.array(x.astype(mx.float32)).astype(ml_dtypes.bfloat16)
+        # np.array evaluates through the buffer protocol, no eval needed.
+        return np.array(x)
 
 
 def is_tensor(x):
