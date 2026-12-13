@@ -23,9 +23,11 @@ from keras.src.utils import traceback_utils
 from keras.src.utils.python_utils import pythonify_logs
 from keras_mlx.src import distribution_lib
 from keras_mlx.src import random as mlx_random
+from keras_mlx.src.ops.core import DATA_PIPELINE_ADVICE
 from keras_mlx.src.ops.core import UnboundedLoopError
 from keras_mlx.src.ops.core import convert_to_numpy
 from keras_mlx.src.ops.core import convert_to_tensor
+from keras_mlx.src.ops.core import explain_cross_thread_errors
 from keras_mlx.src.random import in_compiled_step
 from keras_mlx.src.random import tracing_compiled_step
 
@@ -96,6 +98,11 @@ def _held_by_trainer(shape, dtype=None):
         "so they can't be read from a data pipeline worker or from a "
         "callback that calls a layer directly."
     )
+
+
+def _eval(*arrays):
+    with explain_cross_thread_errors():
+        mx.eval(*arrays)
 
 
 class _State:
@@ -564,7 +571,7 @@ class Trainer(BaseTrainer):
         return captured
 
     def _eval_captured_arrays(self, captured):
-        mx.eval(*(v for k, v in captured.items() if k not in _TRACE_ARRAYS))
+        _eval(*(v for k, v in captured.items() if k not in _TRACE_ARRAYS))
 
     def _record_trace_arrays(self, before):
         # Arrays a layer kept from a trace can be tracers, which mx.eval
@@ -745,7 +752,7 @@ class Trainer(BaseTrainer):
                             self._state_synced = False
 
                         logs, state = self.train_function(state, iter(data))
-                        mx.eval(logs, state)
+                        _eval(logs, state)
                         (
                             trainable_variables,
                             non_trainable_variables,
@@ -911,7 +918,7 @@ class Trainer(BaseTrainer):
                         self._state_synced = False
 
                     logs, state = self.test_function(state, iter(data))
-                    mx.eval(logs, state)
+                    _eval(logs, state)
                     (
                         trainable_variables,
                         non_trainable_variables,
@@ -1019,7 +1026,7 @@ class Trainer(BaseTrainer):
                     batch_outputs, state = self.predict_function(
                         state, iter(data)
                     )
-                    mx.eval(batch_outputs, state)
+                    _eval(batch_outputs, state)
                     (trainable_variables, non_trainable_variables) = state
                     outputs = append_to_outputs(batch_outputs, outputs)
 
@@ -1083,7 +1090,7 @@ class Trainer(BaseTrainer):
         )
         self._state_synced = False
         logs, state = self.train_function(state, data())
-        mx.eval(logs, state)
+        _eval(logs, state)
 
         # State sync
         (
@@ -1134,7 +1141,7 @@ class Trainer(BaseTrainer):
         )
         self._state_synced = False
         logs, state = self.test_function(state, data())
-        mx.eval(logs, state)
+        _eval(logs, state)
 
         # State sync
         trainable_variables, non_trainable_variables, metrics_variables = state
@@ -1170,7 +1177,7 @@ class Trainer(BaseTrainer):
             yield (x,)
 
         batch_outputs, state = self.predict_function(state, data())
-        mx.eval(batch_outputs, state)
+        _eval(batch_outputs, state)
         trainable_variables, non_trainable_variables = state
         self._mlx_state = _State(
             non_trainable_variables=non_trainable_variables
@@ -1199,16 +1206,18 @@ class MLXEpochIterator(EpochIterator):
         class_weight=None,
         steps_per_execution=1,
     ):
-        super().__init__(
-            x,
-            y=y,
-            sample_weight=sample_weight,
-            batch_size=batch_size,
-            steps_per_epoch=steps_per_epoch,
-            shuffle=shuffle,
-            class_weight=class_weight,
-            steps_per_execution=steps_per_execution,
-        )
+        # Adapters such as Grain's read the first batches here.
+        with explain_cross_thread_errors(DATA_PIPELINE_ADVICE):
+            super().__init__(
+                x,
+                y=y,
+                sample_weight=sample_weight,
+                batch_size=batch_size,
+                steps_per_epoch=steps_per_epoch,
+                shuffle=shuffle,
+                class_weight=class_weight,
+                steps_per_execution=steps_per_execution,
+            )
         self.group = None
         # Set when another process stops the loop.
         self.stopped = False
@@ -1260,15 +1269,22 @@ class MLXEpochIterator(EpochIterator):
         self._current_iterator = None
         self.data_adapter.on_epoch_end()
 
+    def reset(self):
+        # fit resets right after the build, and the adapter then re-raises
+        # the worker error of a prefetched batch.
+        with explain_cross_thread_errors(DATA_PIPELINE_ADVICE):
+            super().reset()
+
     def _next_chunk(self):
-        begin_step, end_step, iterator = next(self._epoch_iterator)
-        with self.catch_stop_iteration():
-            buffer = next(iterator)
-            return (
-                begin_step,
-                end_step,
-                _data_to_mlx(buffer),
-            )
+        with explain_cross_thread_errors(DATA_PIPELINE_ADVICE):
+            begin_step, end_step, iterator = next(self._epoch_iterator)
+            with self.catch_stop_iteration():
+                buffer = next(iterator)
+                return (
+                    begin_step,
+                    end_step,
+                    _data_to_mlx(buffer),
+                )
         raise StopIteration
 
     def _get_iterator(self):
