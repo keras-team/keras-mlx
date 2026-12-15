@@ -206,6 +206,10 @@ jobs:
 
       - name: Run the keras-mlx tests
         working-directory: ./keras
+        env:
+          # Several processes on the hosted runner's GPU hit Metal timeouts,
+          # so the data parallel workers run on the CPU here.
+          KERAS_MLX_TEST_CPU_WORKERS: "1"
         run: python -m pytest ../keras-mlx/integration_tests
 
       - name: Collect failed tests
