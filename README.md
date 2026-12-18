@@ -142,8 +142,16 @@ the first import.
 - A custom `train_step`, `test_step` or `predict_step` takes `(state, data)`,
   as on the JAX backend.
 - `keras.distribution.DataParallel` is supported, with one process per
-  device. `ModelParallel` works when every variable layout is replicated, that
-  is each axis is `None` or a device mesh axis of size 1.
+  device. `ModelParallel` can shard variables. Each process then stores one
+  tile of a sharded variable and of its optimizer slots, and a train step
+  gathers the whole variable on every process. Training them needs Adadelta,
+  Adagrad, Adam, Adamax, AdamW, Ftrl, Lion, Nadam, RMSprop, ScheduleFreeAdamW
+  or SGD, not a subclass, and does not support `clipnorm`, `global_clipnorm`,
+  a constraint on a sharded variable, a custom `train_step`, sharded metric
+  variables or the `LossScaleOptimizer` that `mixed_float16` adds. Reading a
+  sharded variable gathers it from every process, so every process must make
+  the same reads in the same order. Layer output layouts can split only the
+  batch axis.
 - An MLX array can't be evaluated on a thread other than the one that created
   it, so Keras utilities that build batches on a Grain worker thread, such as
   `image_dataset_from_directory` with Grain, fail.
