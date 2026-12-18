@@ -85,6 +85,10 @@ causal_lm = keras_hub.models.CausalLM.from_preset("gpt2_base_en")
 print(causal_lm.generate("The quick brown fox", max_length=30))
 ```
 
+With KerasHub 0.34 or later, `generate()` compiles the decoding loop with
+`mx.compile`. Pass `run_eagerly=True` or `jit_compile=False` to `compile()`
+to turn that off.
+
 ## Installation
 
 Keras MLX is on PyPI as `keras-mlx`, and as an extra of Keras:
