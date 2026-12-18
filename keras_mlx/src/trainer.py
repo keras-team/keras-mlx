@@ -22,9 +22,12 @@ from keras.src.trainers.trainer import BaseTrainer
 from keras.src.utils import traceback_utils
 from keras.src.utils.python_utils import pythonify_logs
 from keras_mlx.src import distribution_lib
+from keras_mlx.src import random as mlx_random
+from keras_mlx.src.ops.core import DATA_PIPELINE_ADVICE
 from keras_mlx.src.ops.core import UnboundedLoopError
 from keras_mlx.src.ops.core import convert_to_numpy
 from keras_mlx.src.ops.core import convert_to_tensor
+from keras_mlx.src.ops.core import explain_cross_thread_errors
 from keras_mlx.src.random import in_compiled_step
 from keras_mlx.src.random import tracing_compiled_step
 
@@ -88,6 +91,20 @@ def _data_to_mlx(data):
     return tree.map_structure(convert_to_tensor, data, none_is_leaf=False)
 
 
+def _held_by_trainer(shape, dtype=None):
+    # Reading a purged variable calls its initializer, so this is the error.
+    raise RuntimeError(
+        "`fit()`, `evaluate()` or `predict()` holds the model's variables, "
+        "so they can't be read from a data pipeline worker or from a "
+        "callback that calls a layer directly."
+    )
+
+
+def _eval(*arrays):
+    with explain_cross_thread_errors():
+        mx.eval(*arrays)
+
+
 class _State:
     """Step outputs kept for callbacks. Not a dict, the tracker walks those."""
 
@@ -130,20 +147,19 @@ class Trainer(BaseTrainer):
         non_trainable_variables = self._mlx_state.non_trainable_variables
         optimizer_variables = self._mlx_state.optimizer_variables
         metrics_variables = self._mlx_state.metrics_variables
+        pairs = []
         if trainable_variables:
-            for ref_v, v in zip(self.trainable_variables, trainable_variables):
-                ref_v.assign(v)
+            pairs += zip(self.trainable_variables, trainable_variables)
         if non_trainable_variables:
-            for ref_v, v in zip(
-                self.non_trainable_variables, non_trainable_variables
-            ):
-                ref_v.assign(v)
+            pairs += zip(self.non_trainable_variables, non_trainable_variables)
         if optimizer_variables:
-            for ref_v, v in zip(self.optimizer.variables, optimizer_variables):
-                ref_v.assign(v)
+            pairs += zip(self.optimizer.variables, optimizer_variables)
         if metrics_variables:
-            for ref_v, v in zip(self.metrics_variables, metrics_variables):
-                ref_v.assign(v)
+            pairs += zip(self.metrics_variables, metrics_variables)
+        for ref_v, v in pairs:
+            ref_v.assign(v)
+            if ref_v._initializer is _held_by_trainer:
+                ref_v._initializer = None
         self._state_synced = True
 
     def _get_mlx_state(
@@ -155,21 +171,23 @@ class Trainer(BaseTrainer):
         purge_model_variables=False,
     ):
         state = []
-        if trainable_variables:
-            state.append([v.value for v in self.trainable_variables])
-        if non_trainable_variables:
-            state.append([v.value for v in self.non_trainable_variables])
-        if optimizer_variables:
-            state.append([v.value for v in self.optimizer.variables])
-        if metrics_variables:
-            state.append([v.value for v in self.metrics_variables])
-        if purge_model_variables:
-            self._purge_model_variables(
-                trainable_variables=trainable_variables,
-                non_trainable_variables=non_trainable_variables,
-                optimizer_variables=optimizer_variables,
-                metric_variables=metrics_variables,
-            )
+        # Wait for a draw in another thread to evaluate the state it assigns.
+        with mlx_random._DRAW_SEED_LOCK:
+            if trainable_variables:
+                state.append([v.value for v in self.trainable_variables])
+            if non_trainable_variables:
+                state.append([v.value for v in self.non_trainable_variables])
+            if optimizer_variables:
+                state.append([v.value for v in self.optimizer.variables])
+            if metrics_variables:
+                state.append([v.value for v in self.metrics_variables])
+            if purge_model_variables:
+                self._purge_model_variables(
+                    trainable_variables=trainable_variables,
+                    non_trainable_variables=non_trainable_variables,
+                    optimizer_variables=optimizer_variables,
+                    metric_variables=metrics_variables,
+                )
         return tuple(state)
 
     def _purge_model_variables(
@@ -189,18 +207,20 @@ class Trainer(BaseTrainer):
         When finished updating the model variables by training, then we can
         reattach them to the model with `state_sync()`.
         """
+        variables = []
         if trainable_variables:
-            for v in self.trainable_variables:
-                v._value = None
+            variables += self.trainable_variables
         if non_trainable_variables:
-            for v in self.non_trainable_variables:
-                v._value = None
+            variables += self.non_trainable_variables
         if optimizer_variables:
-            for v in self.optimizer.variables:
-                v._value = None
+            variables += self.optimizer.variables
         if metric_variables:
-            for v in self.metrics_variables:
-                v._value = None
+            variables += self.metrics_variables
+        for v in variables:
+            v._value = None
+            # A variable deferred inside a scope keeps its own initializer.
+            if v._initializer is None:
+                v._initializer = _held_by_trainer
 
     def compute_loss_and_updates(
         self,
@@ -551,7 +571,7 @@ class Trainer(BaseTrainer):
         return captured
 
     def _eval_captured_arrays(self, captured):
-        mx.eval(*(v for k, v in captured.items() if k not in _TRACE_ARRAYS))
+        _eval(*(v for k, v in captured.items() if k not in _TRACE_ARRAYS))
 
     def _record_trace_arrays(self, before):
         # Arrays a layer kept from a trace can be tracers, which mx.eval
@@ -732,7 +752,7 @@ class Trainer(BaseTrainer):
                             self._state_synced = False
 
                         logs, state = self.train_function(state, iter(data))
-                        mx.eval(logs, state)
+                        _eval(logs, state)
                         (
                             trainable_variables,
                             non_trainable_variables,
@@ -898,7 +918,7 @@ class Trainer(BaseTrainer):
                         self._state_synced = False
 
                     logs, state = self.test_function(state, iter(data))
-                    mx.eval(logs, state)
+                    _eval(logs, state)
                     (
                         trainable_variables,
                         non_trainable_variables,
@@ -1006,7 +1026,7 @@ class Trainer(BaseTrainer):
                     batch_outputs, state = self.predict_function(
                         state, iter(data)
                     )
-                    mx.eval(batch_outputs, state)
+                    _eval(batch_outputs, state)
                     (trainable_variables, non_trainable_variables) = state
                     outputs = append_to_outputs(batch_outputs, outputs)
 
@@ -1070,7 +1090,7 @@ class Trainer(BaseTrainer):
         )
         self._state_synced = False
         logs, state = self.train_function(state, data())
-        mx.eval(logs, state)
+        _eval(logs, state)
 
         # State sync
         (
@@ -1121,7 +1141,7 @@ class Trainer(BaseTrainer):
         )
         self._state_synced = False
         logs, state = self.test_function(state, data())
-        mx.eval(logs, state)
+        _eval(logs, state)
 
         # State sync
         trainable_variables, non_trainable_variables, metrics_variables = state
@@ -1157,7 +1177,7 @@ class Trainer(BaseTrainer):
             yield (x,)
 
         batch_outputs, state = self.predict_function(state, data())
-        mx.eval(batch_outputs, state)
+        _eval(batch_outputs, state)
         trainable_variables, non_trainable_variables = state
         self._mlx_state = _State(
             non_trainable_variables=non_trainable_variables
@@ -1186,16 +1206,18 @@ class MLXEpochIterator(EpochIterator):
         class_weight=None,
         steps_per_execution=1,
     ):
-        super().__init__(
-            x,
-            y=y,
-            sample_weight=sample_weight,
-            batch_size=batch_size,
-            steps_per_epoch=steps_per_epoch,
-            shuffle=shuffle,
-            class_weight=class_weight,
-            steps_per_execution=steps_per_execution,
-        )
+        # Adapters such as Grain's read the first batches here.
+        with explain_cross_thread_errors(DATA_PIPELINE_ADVICE):
+            super().__init__(
+                x,
+                y=y,
+                sample_weight=sample_weight,
+                batch_size=batch_size,
+                steps_per_epoch=steps_per_epoch,
+                shuffle=shuffle,
+                class_weight=class_weight,
+                steps_per_execution=steps_per_execution,
+            )
         self.group = None
         # Set when another process stops the loop.
         self.stopped = False
@@ -1247,15 +1269,22 @@ class MLXEpochIterator(EpochIterator):
         self._current_iterator = None
         self.data_adapter.on_epoch_end()
 
+    def reset(self):
+        # fit resets right after the build, and the adapter then re-raises
+        # the worker error of a prefetched batch.
+        with explain_cross_thread_errors(DATA_PIPELINE_ADVICE):
+            super().reset()
+
     def _next_chunk(self):
-        begin_step, end_step, iterator = next(self._epoch_iterator)
-        with self.catch_stop_iteration():
-            buffer = next(iterator)
-            return (
-                begin_step,
-                end_step,
-                _data_to_mlx(buffer),
-            )
+        with explain_cross_thread_errors(DATA_PIPELINE_ADVICE):
+            begin_step, end_step, iterator = next(self._epoch_iterator)
+            with self.catch_stop_iteration():
+                buffer = next(iterator)
+                return (
+                    begin_step,
+                    end_step,
+                    _data_to_mlx(buffer),
+                )
         raise StopIteration
 
     def _get_iterator(self):

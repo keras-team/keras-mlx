@@ -144,9 +144,12 @@ the first import.
 - `keras.distribution.DataParallel` is supported, with one process per
   device. `ModelParallel` works when every variable layout is replicated, that
   is each axis is `None` or a device mesh axis of size 1.
-- An MLX array can't be evaluated on a thread other than the one that created
-  it, so Keras utilities that build batches on a Grain worker thread, such as
-  `image_dataset_from_directory` with Grain, fail.
+- Data pipeline workers, such as `PyDataset` workers or a Grain `map`, should
+  return NumPy arrays, because MLX only evaluates an array on the thread that
+  built it. `image_dataset_from_directory` with `format="grain"` doesn't, so
+  keep the default `format="tf"`. Evaluate an adapted layer on the main thread
+  before the workers use it, for example with
+  `keras.ops.convert_to_numpy(layer(x))`.
 - Evaluating MLX arrays in a forked process can hang, so use the `spawn`
   start method with `multiprocessing`.
 - `RandomCrop` fails in training mode when the input is larger than the crop,
