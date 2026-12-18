@@ -11,5 +11,6 @@ SUPPORTS_SPARSE_TENSORS = False
 SUPPORTS_RAGGED_TENSORS = False
 SUPPORTS_COMPLEX_DTYPES = True
 SUPPORTS_GRADIENT = True
+SUPPORTS_STRING_TENSORS = False
 # mlx does not support evaluating one graph from several threads.
 IS_THREAD_SAFE = False
