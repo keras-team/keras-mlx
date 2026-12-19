@@ -1,3 +1,4 @@
+import contextlib
 import itertools
 import warnings
 import weakref
@@ -75,6 +76,20 @@ def _combine(value, aggregation, group, dist):
 _TRACE_ARRAYS = weakref.WeakValueDictionary()
 
 
+@contextlib.contextmanager
+def _bound_variables(variables, values):
+    # A read falls back to `_value` when the innermost StatelessScope does
+    # not map the variable. Outer scopes are not checked.
+    previous = [v._value for v in variables]
+    try:
+        for v, value in zip(variables, values, strict=True):
+            v._value = value
+        yield
+    finally:
+        for v, value in zip(variables, previous):
+            v._value = value
+
+
 def _with_tracing_flag(step):
     # Runs while mx.compile traces the step.
     def traced_step(*args):
@@ -146,6 +161,25 @@ class Trainer(BaseTrainer):
                 ref_v.assign(v)
         self._state_synced = True
 
+    def _state_variables(
+        self,
+        trainable_variables=False,
+        non_trainable_variables=False,
+        optimizer_variables=False,
+        metrics_variables=False,
+    ):
+        variables = []
+        if trainable_variables:
+            variables.append(self.trainable_variables)
+        if non_trainable_variables:
+            variables.append(self.non_trainable_variables)
+        optimizer = getattr(self, "optimizer", None)
+        if optimizer_variables and optimizer is not None:
+            variables.append(optimizer.variables)
+        if metrics_variables:
+            variables.append(self.metrics_variables)
+        return variables
+
     def _get_mlx_state(
         self,
         trainable_variables=False,
@@ -154,15 +188,15 @@ class Trainer(BaseTrainer):
         metrics_variables=False,
         purge_model_variables=False,
     ):
-        state = []
-        if trainable_variables:
-            state.append([v.value for v in self.trainable_variables])
-        if non_trainable_variables:
-            state.append([v.value for v in self.non_trainable_variables])
-        if optimizer_variables:
-            state.append([v.value for v in self.optimizer.variables])
-        if metrics_variables:
-            state.append([v.value for v in self.metrics_variables])
+        state = tuple(
+            [v.value for v in variables]
+            for variables in self._state_variables(
+                trainable_variables=trainable_variables,
+                non_trainable_variables=non_trainable_variables,
+                optimizer_variables=optimizer_variables,
+                metrics_variables=metrics_variables,
+            )
+        )
         if purge_model_variables:
             self._purge_model_variables(
                 trainable_variables=trainable_variables,
@@ -170,7 +204,7 @@ class Trainer(BaseTrainer):
                 optimizer_variables=optimizer_variables,
                 metric_variables=metrics_variables,
             )
-        return tuple(state)
+        return state
 
     def _purge_model_variables(
         self,
@@ -560,17 +594,29 @@ class Trainer(BaseTrainer):
             if key not in before:
                 _TRACE_ARRAYS[key] = value
 
-    def _compile_step(self, step):
+    def _compile_step(self, step_function, reads_optimizer=False, **groups):
+        def step(state, data, optimizer_values=()):
+            # Listed on each call, since freezing a layer reorders them.
+            bound = list(itertools.chain(*self._state_variables(**groups)))
+            values = list(itertools.chain(*state))
+            if optimizer_values:
+                bound += self.optimizer.variables
+                values += optimizer_values
+            # A read no scope maps, like a loss reading the optimizer
+            # iterations, sees these values.
+            with _bound_variables(bound, values):
+                return step_function(state, data)
+
         if self.run_eagerly or not self.jit_compile:
             return step
         flagged_step = _with_tracing_flag(step)
 
-        def step_with_evaluated_arrays(state, data):
+        def step_with_evaluated_arrays(state, data, optimizer_values):
             # Runs on every trace. A later adapt() is seen on the next trace.
             before = self._captured_arrays()
             self._eval_captured_arrays(before)
             try:
-                return flagged_step(state, data)
+                return flagged_step(state, data, optimizer_values)
             finally:
                 self._record_trace_arrays(before)
 
@@ -578,8 +624,14 @@ class Trainer(BaseTrainer):
 
         def compiled_step(state, data):
             if self.jit_compile:
+                optimizer_values = []
+                if reads_optimizer and getattr(self, "optimizer", None):
+                    # Inputs, or the trace keeps the values they have now.
+                    optimizer_values = [
+                        v.value for v in self.optimizer.variables
+                    ]
                 try:
-                    return compiled(state, data)
+                    return compiled(state, data, optimizer_values)
                 except UnboundedLoopError as e:
                     # Every step function of the model reads this.
                     self.jit_compile = False
@@ -596,7 +648,13 @@ class Trainer(BaseTrainer):
         self._broadcast_weights(optimizer=True)
         if self.train_function is not None and not force:
             return
-        train_step = self._compile_step(self.train_step)
+        train_step = self._compile_step(
+            self.train_step,
+            trainable_variables=True,
+            non_trainable_variables=True,
+            optimizer_variables=True,
+            metrics_variables=True,
+        )
 
         step_function = self._make_function(train_step)
         self.train_function = step_function
@@ -605,7 +663,13 @@ class Trainer(BaseTrainer):
         self._broadcast_weights()
         if self.test_function is not None and not force:
             return
-        test_step = self._compile_step(self.test_step)
+        test_step = self._compile_step(
+            self.test_step,
+            reads_optimizer=True,
+            trainable_variables=True,
+            non_trainable_variables=True,
+            metrics_variables=True,
+        )
 
         step_function = self._make_function(test_step)
         self.test_function = step_function
@@ -614,7 +678,11 @@ class Trainer(BaseTrainer):
         self._broadcast_weights()
         if self.predict_function is not None and not force:
             return
-        predict_step = self._compile_step(self.predict_step)
+        predict_step = self._compile_step(
+            self.predict_step,
+            trainable_variables=True,
+            non_trainable_variables=True,
+        )
 
         step_function = self._make_function(
             predict_step, concatenate_outputs=True
