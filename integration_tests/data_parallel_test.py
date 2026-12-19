@@ -27,7 +27,6 @@ import keras
 from keras.src import testing
 from keras.src.backend import distribution_lib as backend_dlib
 from keras.src.backend.common.symbolic_scope import SymbolicScope
-from keras.src.backend.common.symbolic_scope import in_symbolic_scope
 from keras_mlx.src import distribution_lib as dlib
 from keras_mlx.src import trainer
 
@@ -122,23 +121,6 @@ def _model(
         steps_per_execution=steps_per_execution,
     )
     return model
-
-
-class _ScopeOnCall(keras.Model):
-    """Records whether each call runs in a `SymbolicScope`."""
-
-    def __init__(self):
-        super().__init__()
-        self.dense = keras.layers.Dense(1)
-        self.symbolic = []
-
-    def build(self, input_shape):
-        # Builds without a symbolic call, so the first call is the build's.
-        self.dense.build(input_shape)
-
-    def call(self, x):
-        self.symbolic.append(in_symbolic_scope())
-        return self.dense(x)
 
 
 def _flat_weights(model):
@@ -1762,6 +1744,53 @@ def _swapped_worker():
     }
 
 
+class _ReadsMetrics(keras.Model):
+    """Reads the metrics in `call()`, which sums them over the processes."""
+
+    def __init__(self):
+        super().__init__()
+        self.dense = keras.layers.Dense(1, kernel_initializer="ones")
+        self.activation = keras.layers.Activation("linear")
+        self.metric_reads = 0
+
+    def call(self, x):
+        # Keras calls this before the metrics are built. The loss tracker
+        # has no `built`.
+        if all(getattr(metric, "built", True) for metric in self.metrics):
+            self.metric_reads += 1
+            self.get_metrics_result()
+        return self.activation(self.dense(x))
+
+
+def _metrics_on_call_worker():
+    keras.distribution.set_distribution(
+        keras.distribution.DataParallel(auto_shard_dataset=False)
+    )
+    rank = backend_dlib.process_id()
+    x = np.ones((2, 4), "float32")
+    model = _ReadsMetrics()
+    model.compile(loss="mse", metrics=["mae"])
+    # A step of `fit()` detaches the metric variables, so `call()` could
+    # not read them there.
+    model.compute_metrics(x, np.zeros((2, 1), "float32"), model(x))
+    # The weights are sent here, so process 1 builds the layer alone below.
+    model.predict(x, verbose=0)
+    results = {}
+    for name in ("predicted", "predicted_on_batch"):
+        # Process 1 alone builds the layer, so the build must not sum.
+        if rank == 1:
+            model.activation.built = False
+        if name == "predicted":
+            results[name] = model.predict(x, verbose=0)
+        else:
+            results[name] = model.predict_on_batch(x)
+    # A sum left over from a build would pair with this one and change it.
+    group = mx.distributed.init()
+    results["after"] = np.asarray(dlib.all_sum(mx.array([rank + 1]), group))
+    results["metric_reads"] = model.metric_reads
+    return results
+
+
 def _worker(out_dir, kind, *args):
     if "KERAS_MLX_TEST_CPU_WORKERS" in os.environ:
         # Several processes on a hosted runner's GPU hit Metal timeouts.
@@ -1790,6 +1819,7 @@ def _worker(out_dir, kind, *args):
         "custom_step": _custom_step_worker,
         "metric_order": _metric_order_worker,
         "swapped": _swapped_worker,
+        "metrics_on_call": _metrics_on_call_worker,
     }
     if kind in workers:
         results = workers[kind](*args)
@@ -1928,15 +1958,11 @@ def _worker(out_dir, kind, *args):
     predicted = _model(seed=rank).predict(
         x[:PER_PROCESS_BATCH], batch_size=PER_PROCESS_BATCH, verbose=0
     )
-    # Nothing is sharded, so predict() builds it as on one process.
-    unbuilt = _ScopeOnCall()
-    unbuilt.predict(x[:PER_PROCESS_BATCH], verbose=0)
     np.savez(
         os.path.join(out_dir, f"{rank}.npz"),
         synced=synced,
         evaluated=evaluated,
         predicted=predicted,
-        build_symbolic=unbuilt.symbolic[0],
         weights=_flat_weights(model),
         loss=history.history["loss"],
         mae=history.history["mae"],
@@ -2395,6 +2421,8 @@ class DataParallelTest(testing.TestCase):
             model.train_on_batch(x, y)
             model.test_on_batch(x, y)
             model.predict_on_batch(x)
+            # An unbuilt model, so predict() builds it on the batch.
+            keras.Sequential([keras.layers.Dense(1)]).predict(x, verbose=0)
 
     def test_predict_stops_after_the_batch(self):
         model = _model(seed=0)
@@ -2964,6 +2992,16 @@ class DataParallelTest(testing.TestCase):
             self.assertAllClose(result["predicted"], expected)
             self.assertAllClose(result["predicted_on_batch"], expected)
 
+    def test_predict_build_on_one_process_runs_no_collective(self):
+        results = self._run_workers("metrics_on_call")
+        for result in results:
+            self.assertAllClose(result["predicted"], [[4.0], [4.0]])
+            self.assertAllClose(result["predicted_on_batch"], [[4.0], [4.0]])
+            self.assertAllClose(result["after"], [3])
+        # The two builds on process 1 read the metrics too.
+        reads = [int(result["metric_reads"]) for result in results]
+        self.assertEqual(reads[1], reads[0] + 2)
+
     @_needs_compile
     def test_eager_fallback_on_one_process(self):
         results = self._run_workers("fallback")
@@ -3312,7 +3350,6 @@ class DataParallelTest(testing.TestCase):
         # predict() starts the replicas from process 0's weights too.
         for result in results:
             self.assertAllClose(result["predicted"], predicted)
-            self.assertFalse(result["build_symbolic"])
         for result in results:
             self.assertAllClose(result["weights"], _flat_weights(model))
             self.assertAllClose(result["loss"], history.history["loss"])
