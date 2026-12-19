@@ -734,11 +734,14 @@ class Trainer(BaseTrainer):
 
     def _build_on(self, x):
         """Build the model by calling it on the batch `x`."""
-        # Sharded variables read as zeros, as in `_symbolic_build()`, so a
-        # layer with no weights can build on one process alone.
-        distributed = distribution_lib.num_processes() > 1
-        symbolic = SymbolicScope if distributed else contextlib.nullcontext
-        with StatelessScope(), symbolic():
+        # Sharded variables, also ones the build makes, read as zeros as in
+        # `_symbolic_build()`, so a weightless layer can build on one process.
+        dist = distribution()
+        symbolic = self._has_sharded_variables(optimizer=False) or (
+            isinstance(dist, ModelParallel) and dist.num_processes > 1
+        )
+        scope = SymbolicScope if symbolic else contextlib.nullcontext
+        with StatelessScope(), scope():
             self(x)
 
     def _not_broadcast(self, variables):

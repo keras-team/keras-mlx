@@ -27,6 +27,7 @@ import keras
 from keras.src import testing
 from keras.src.backend import distribution_lib as backend_dlib
 from keras.src.backend.common.symbolic_scope import SymbolicScope
+from keras.src.backend.common.symbolic_scope import in_symbolic_scope
 from keras_mlx.src import distribution_lib as dlib
 from keras_mlx.src import trainer
 
@@ -121,6 +122,23 @@ def _model(
         steps_per_execution=steps_per_execution,
     )
     return model
+
+
+class _ScopeOnCall(keras.Model):
+    """Records whether each call runs in a `SymbolicScope`."""
+
+    def __init__(self):
+        super().__init__()
+        self.dense = keras.layers.Dense(1)
+        self.symbolic = []
+
+    def build(self, input_shape):
+        # Builds without a symbolic call, so the first call is the build's.
+        self.dense.build(input_shape)
+
+    def call(self, x):
+        self.symbolic.append(in_symbolic_scope())
+        return self.dense(x)
 
 
 def _flat_weights(model):
@@ -1888,11 +1906,15 @@ def _worker(out_dir, kind, *args):
     predicted = _model(seed=rank).predict(
         x[:PER_PROCESS_BATCH], batch_size=PER_PROCESS_BATCH, verbose=0
     )
+    # Nothing is sharded, so predict() builds it as on one process.
+    unbuilt = _ScopeOnCall()
+    unbuilt.predict(x[:PER_PROCESS_BATCH], verbose=0)
     np.savez(
         os.path.join(out_dir, f"{rank}.npz"),
         synced=synced,
         evaluated=evaluated,
         predicted=predicted,
+        build_symbolic=unbuilt.symbolic[0],
         weights=_flat_weights(model),
         loss=history.history["loss"],
         mae=history.history["mae"],
@@ -3246,6 +3268,7 @@ class DataParallelTest(testing.TestCase):
         # predict() starts the replicas from process 0's weights too.
         for result in results:
             self.assertAllClose(result["predicted"], predicted)
+            self.assertFalse(result["build_symbolic"])
         for result in results:
             self.assertAllClose(result["weights"], _flat_weights(model))
             self.assertAllClose(result["loss"], history.history["loss"])
