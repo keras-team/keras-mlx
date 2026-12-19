@@ -109,6 +109,19 @@ class GenerateFunctionTest(testing.TestCase):
         with self.assertRaisesRegex(ValueError, "seeded random ops"):
             _model_with(generate_step).generate()
 
+    @_needs_compile
+    def test_assigning_an_unlisted_variable_raises(self):
+        seed = keras.random.SeedGenerator(5)
+
+        def generate_step(model):
+            def body(i, x):
+                return i + 1, x + keras.random.uniform((), seed=seed)
+
+            return ops.while_loop(lambda i, x: i < 3, body, (0, 0.0))
+
+        with self.assertRaisesRegex(ValueError, "lists in `variables`"):
+            _model_with(generate_step).generate()
+
     def test_layer_built_in_the_first_iteration(self):
         def generate_step(model, x):
             model.noise = _Noise()

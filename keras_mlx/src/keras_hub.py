@@ -18,9 +18,20 @@ def _compile_body(model, body):
     sampler = getattr(model, "sampler", None)
     variables = [*getattr(sampler, "variables", ()), *model.variables]
 
+    variable_ids = {id(v) for v in variables}
+
     def step(values, loop_vars):
         with StatelessScope(zip(variables, values)) as scope:
             outputs = body(*loop_vars)
+        if not scope.state_mapping.keys() <= variable_ids:
+            raise ValueError(
+                "The loop body of `generate()` assigned a variable that "
+                "neither the model nor its sampler lists in `variables`, "
+                "such as the seed of a sampler that another sampler calls. "
+                "`mx.compile` would drop the new value. Add it to the "
+                "`variables` of the sampler, or pass `run_eagerly=True` to "
+                "`compile()`."
+            )
         # Generation leaves the weights alone, so return only what the
         # body assigns, such as the sampler seed.
         new_values = [scope.get_current_value(v) for v in variables]
