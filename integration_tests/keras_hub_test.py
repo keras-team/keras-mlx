@@ -149,6 +149,34 @@ class GenerateFunctionTest(testing.TestCase):
 
         self.assertSameAsEager(generate_step, ops.arange(3.0))
 
+    def test_body_closing_over_a_loop_variable(self):
+        # As in a KerasHub `generate_step` whose step function reads the
+        # padding mask that the sampler also passes as a loop variable.
+        def generate_step(model, mask):
+            def body(i, y, loop_mask):
+                return i + 1, y + mask, loop_mask
+
+            return ops.while_loop(
+                lambda i, y, loop_mask: i < 3,
+                body,
+                (0, ops.zeros((3,)), mask),
+            )
+
+        self.assertSameAsEager(generate_step, ops.arange(3.0))
+
+    def test_body_closing_over_a_variable_value(self):
+        def generate_step(model):
+            kernel = ops.convert_to_tensor(model.dense.kernel)
+
+            def body(i, y):
+                return i + 1, y + kernel[0]
+
+            return ops.while_loop(
+                lambda i, y: i < 3, body, (0, ops.zeros((3,)))
+            )
+
+        self.assertSameAsEager(generate_step)
+
     def test_inner_loop(self):
         def generate_step(model):
             def body(i, x):

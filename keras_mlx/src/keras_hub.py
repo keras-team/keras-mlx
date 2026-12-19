@@ -1,8 +1,16 @@
 """Hooks that KerasHub looks up on the MLX backend."""
 
+import mlx.core as mx
+
+from keras.src import tree
 from keras.src.backend.common.stateless_scope import StatelessScope
 from keras_mlx.src.ops import core
 from keras_mlx.src.random import in_compiled_step
+
+
+def _new_array(x):
+    # `+x` shares the buffer of `x` and keeps its gradient.
+    return +x if isinstance(x, mx.array) else x
 
 
 def _compile_body(model, body):
@@ -26,7 +34,10 @@ def _compile_body(model, body):
     compiled = model._mx_compile(step)
 
     def compiled_body(*loop_vars):
-        assigned, outputs = compiled([v.value for v in variables], loop_vars)
+        # `mx.compile` rejects an input that the body also reads from its
+        # closure, like a mask passed as a loop variable, so pass new arrays.
+        inputs = ([v.value for v in variables], loop_vars)
+        assigned, outputs = compiled(*tree.map_structure(_new_array, inputs))
         for i, value in assigned:
             variables[i].assign(value)
         return outputs
