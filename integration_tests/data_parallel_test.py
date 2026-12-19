@@ -1560,10 +1560,13 @@ def _rerun_counts_worker():
         counts = []
         for step in range(4):
             rows = 2 if step == 2 and rank == 0 else 3
-            x = np.ones((rows, 4), "float32")
+            x = np.full((rows, 4), rank + 1.0, "float32")
             model.train_on_batch(x, np.zeros((rows, 1), "float32"))
             counts.append(float(model._loss_tracker.count))
-        results[f"{jit_compile}_agreed"] = len(model._agreed_assigned)
+            if step == 0:
+                moving_mean = model.layers[0].moving_mean.numpy()
+                results[f"{jit_compile}_moving_mean"] = moving_mean
+        results[f"{jit_compile}_state"] = model.layers[1].state.numpy()
         results[f"{jit_compile}_iterations"] = int(model.optimizer.iterations)
         results[f"{jit_compile}_counts"] = counts
     return results
@@ -2976,10 +2979,17 @@ class DataParallelTest(testing.TestCase):
 
     def test_rerun_step_counts_once(self):
         results = self._run_workers("rerun_counts")
+        initial = keras.initializers.RandomNormal(seed=0)((64,))
         for rank, result in enumerate(results):
             for jit_compile in (True, False):
-                # The two moving statistics and the state.
-                self.assertEqual(result[f"{jit_compile}_agreed"], 3)
+                # 1 - momentum times the mean of the inputs, 1 and 2.
+                self.assertAllClose(
+                    result[f"{jit_compile}_moving_mean"], [0.015] * 4
+                )
+                # Half of process 0's increment.
+                self.assertAllClose(
+                    result[f"{jit_compile}_state"], np.asarray(initial) + 0.5
+                )
                 self.assertEqual(result[f"{jit_compile}_iterations"], 4)
                 # The loss counts the rows of each batch once.
                 self.assertAllEqual(
