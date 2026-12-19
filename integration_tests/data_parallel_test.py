@@ -2108,13 +2108,9 @@ class DataParallelTest(testing.TestCase):
             self.assertAllClose(mean, value)
 
     @parameterized.named_parameters(("eager", True), ("compiled", False))
-    def test_single_process_step_is_not_wrapped(self, run_eagerly):
+    def test_single_process_step_is_not_chained(self, run_eagerly):
         model = _model(seed=0)
         model.compile(optimizer="sgd", loss="mse", run_eagerly=run_eagerly)
-        if run_eagerly:
-            self.assertEqual(
-                model._compile_step(model.train_step), model.train_step
-            )
         x, y = _data()
         chained = mock.Mock(side_effect=AssertionError("The step is chained."))
         with mock.patch.object(model, "_chained_step", chained):
@@ -2362,6 +2358,21 @@ class DataParallelTest(testing.TestCase):
         expected = x @ model.layers[0].kernel.numpy()
         self.assertAllClose(model.predict(x, verbose=0), expected)
         self.assertAllClose(model.predict_on_batch(x), expected)
+
+    def test_local_model_leaves_distributed_uninitialized(self):
+        # Initializing can call MPI_Init, which aborts an app that already
+        # called it.
+        x, y = _data()
+        model = _model(seed=0)
+        with mock.patch.object(
+            mx.distributed, "init", side_effect=AssertionError
+        ):
+            model.fit(x, y, verbose=0)
+            model.evaluate(x, y, verbose=0)
+            model.predict(x, verbose=0)
+            model.train_on_batch(x, y)
+            model.test_on_batch(x, y)
+            model.predict_on_batch(x)
 
     def test_predict_stops_after_the_batch(self):
         model = _model(seed=0)

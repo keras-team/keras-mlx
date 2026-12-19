@@ -215,6 +215,9 @@ class Trainer(BaseTrainer):
 
     def _has_sharded_variables(self, optimizer=True):
         """Return whether a model variable, or optimizer one, is sharded."""
+        # No variable is sharded until this process shards one.
+        if not distribution_lib._any_sharded:
+            return False
         # Not cached, since layers added later can bring sharded variables.
         variables = self.variables
         if optimizer:
@@ -224,8 +227,7 @@ class Trainer(BaseTrainer):
     def _gather_group(self):
         """Return the process group when a model variable is sharded."""
         # Reads gather in or out of a scope, so `predict()` votes with this.
-        if distribution_lib.num_processes() == 1:
-            return None
+        # Only a group of several processes can shard a variable.
         if not self._has_sharded_variables(optimizer=False):
             return None
         return mx.distributed.init()
@@ -689,8 +691,6 @@ class Trainer(BaseTrainer):
         Outside a distribution, a train step takes each tile for the whole
         variable, and `evaluate()` cannot keep the processes in step.
         """
-        if distribution_lib.num_processes() == 1:
-            return
         # Only a train step reads the optimizer variables.
         training = method in ("fit", "train_on_batch", "make_train_function")
         if not self._has_sharded_variables(optimizer=training):
@@ -866,11 +866,7 @@ class Trainer(BaseTrainer):
         return outputs, state, distribution_lib._chain, shares
 
     def _compile_step(self, step, averages_state=False):
-        # A single process runs no collectives, so it needs no chain.
-        chained = distribution_lib.num_processes() > 1
         if self.run_eagerly or not self.jit_compile:
-            if not chained:
-                return step
             compiled = None
         else:
             flagged_step = _with_tracing_flag(step)
@@ -909,9 +905,6 @@ class Trainer(BaseTrainer):
             # The same collectives in the same order as the compiled step.
             return self._chained_step(step, state, data)
 
-        if not chained:
-            return compiled_step
-
         # Indices of the float non-trainable values the shares cover. New
         # variables make a new train function, so they are found once.
         floats = None
@@ -919,7 +912,8 @@ class Trainer(BaseTrainer):
         def chained_step(state, data):
             nonlocal floats
             if _replica_group() is None:
-                # A trace cached in the distribution scope runs collectives.
+                # Decided per call, since a step made outside the scope can
+                # run in it. One cached in the scope runs collectives.
                 return compiled_step(state, data)
             # The collectives of the step wait for those before it.
             token = distribution_lib._chain

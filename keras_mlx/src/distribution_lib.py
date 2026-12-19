@@ -380,8 +380,13 @@ def distribute_tensor(tensor, layout):
     return tensor
 
 
+# Whether this process has sharded a variable, so local models skip looking.
+_any_sharded = False
+
+
 def get_shard(layout, shape, path):
     """Return the tile of a variable this process holds, `None` if whole."""
+    global _any_sharded
     received = f"Received: path={path}, shape={shape}, layout={layout}"
     _check_layout(layout, shape, received)
     if not _is_sharded(layout):
@@ -396,7 +401,9 @@ def get_shard(layout, shape, path):
                 "Each sharded dimension must split evenly over its device "
                 f"mesh axis. {received}"
             )
-    return _Shard(shape, axes, mesh)
+    shard = _Shard(shape, axes, mesh)
+    _any_sharded = True
+    return shard
 
 
 class _Shard:
