@@ -2329,7 +2329,9 @@ class DataParallelTest(testing.TestCase):
 
     def test_predict_without_batches_raises(self):
         model = _model(seed=0)
-        with self.assertRaisesRegex(ValueError, "ran no batches"):
+        with self.assertRaisesRegex(
+            ValueError, re.escape("batch of input. Received: num_batches=0")
+        ):
             model.predict(np.zeros((0, 4), "float32"), verbose=0)
 
     def test_predict_uncompiled(self):
@@ -2729,7 +2731,10 @@ class DataParallelTest(testing.TestCase):
                     atol=1e-5,
                 )
             else:
-                self.assertIn("ran no batches", str(result["no_batch_predict"]))
+                self.assertIn(
+                    f"Received: num_batches=0, process_id={rank}",
+                    str(result["no_batch_predict"]),
+                )
             self.assertAllClose(
                 result["predict_end_weights"], [result["unbuilt_weights"]]
             )
@@ -2815,7 +2820,9 @@ class DataParallelTest(testing.TestCase):
         expected, results = self._voted_batches("predict_assign")
         # The bias is two from the second batch.
         self.assertAllClose(results[0]["predicted"], expected + [[0.0], [2.0]])
-        self.assertIn("ran no batches", str(results[1]["error"]))
+        self.assertIn(
+            "Received: num_batches=0, process_id=1", str(results[1]["error"])
+        )
 
     def test_evaluate_syncs_with_another_process(self):
         _, results = self._voted_batches("evaluate_sync")

@@ -1497,9 +1497,16 @@ class Trainer(BaseTrainer):
         # Every process runs the callbacks, which can gather the variables.
         callbacks.on_predict_end()
         if outputs is None:
+            # No outputs to concatenate or to take a structure from.
+            if group is None and gather_group is None:
+                raise ValueError(
+                    "`predict()` needs at least one batch of input. "
+                    "Received: num_batches=0"
+                )
             raise ValueError(
-                "`predict()` ran no batches. The input must have at least "
-                "one batch on every process."
+                "`predict()` needs at least one batch of input on every "
+                "process. Received: num_batches=0, "
+                f"process_id={distribution_lib.process_id()}"
             )
         # np.concatenate cannot read bfloat16 mx arrays, so convert first.
         outputs = tree.map_structure(convert_to_numpy, outputs)
