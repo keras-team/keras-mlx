@@ -289,7 +289,11 @@ def all_mean(values, group):
         size += value.nbytes
     for chunk in chunks:
         flat = mx.concatenate([values[i].reshape(-1) for i in chunk])
-        total = all_sum(flat, group) / group.size()
+        dtype = flat.dtype
+        if dtype == mx.float16:
+            # The sum can pass the float16 max before the division.
+            flat = flat.astype(mx.float32)
+        total = (all_sum(flat, group) / group.size()).astype(dtype)
         offsets = itertools.accumulate(values[i].size for i in chunk[:-1])
         for i, part in zip(chunk, mx.split(total, list(offsets))):
             values[i] = part.reshape(values[i].shape)

@@ -1569,6 +1569,24 @@ def _rerun_counts_worker():
     return results
 
 
+def _float16_worker():
+    keras.distribution.set_distribution(
+        keras.distribution.DataParallel(auto_shard_dataset=False)
+    )
+    layer = keras.layers.Dense(
+        1, use_bias=False, kernel_initializer="zeros", dtype="float16"
+    )
+    model = keras.Sequential([keras.Input((4,)), layer])
+    # The gradient is the mean input, and two of them pass the float16 max.
+    model.compile(
+        optimizer=keras.optimizers.SGD(1e-4),
+        loss=lambda y_true, y_pred: keras.ops.mean(y_pred),
+    )
+    x = np.full((2, 4), 40000.0, "float16")
+    model.train_on_batch(x, np.zeros((2, 1), "float16"))
+    return {"kernel": layer.kernel.numpy()}
+
+
 def _different_shards_worker():
     layout_map = keras.distribution.LayoutMap(_mesh("1x2"))
     if backend_dlib.process_id() == 0:
@@ -1762,6 +1780,7 @@ def _worker(out_dir, kind, *args):
         "voted_batches": _voted_batches_worker,
         "fallback": _fallback_worker,
         "unassigned_state": _unassigned_state_worker,
+        "float16": _float16_worker,
         "different_shards": _different_shards_worker,
         "steady_step": _steady_step_worker,
         "rerun_counts": _rerun_counts_worker,
@@ -2093,13 +2112,13 @@ class DataParallelTest(testing.TestCase):
         ):
             averaged = dlib.all_mean(values, group)
         # The 32 bytes of the first two reach the limit, a dtype change also
-        # starts a new collective.
+        # starts a new collective. float16 is summed in float32.
         self.assertEqual(
             sent,
             [
                 (mx.float32, 8),
                 (mx.float32, 1),
-                (mx.float16, 3),
+                (mx.float32, 3),
                 (mx.float32, 2),
             ],
         )
@@ -2982,6 +3001,10 @@ class DataParallelTest(testing.TestCase):
                 self.assertAllEqual(
                     result[f"{jit_compile}_state"], SHIFTED_STATE
                 )
+
+    def test_float16_gradients_average_without_overflow(self):
+        for result in self._run_workers("float16"):
+            self.assertAllClose(result["kernel"], np.full((4, 1), -4.0))
 
     def test_processes_must_shard_alike(self):
         for result in self._run_workers("different_shards"):
