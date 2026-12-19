@@ -2,7 +2,9 @@
 
 MLX gives each process one device. The trainer averages the gradients of
 replicated variables over all processes. Processes that read the same data
-shard run the same steps.
+shard run the same steps. Each process counts the same, as with
+`tf.distribute`, so when the batches of a step differ in size, a sample in a
+smaller one weighs more.
 
 With `ModelParallel`, a variable whose layout names a mesh axis of size
 more than 1 holds only this process's tile. A train step gathers the whole
@@ -47,7 +49,9 @@ count of each `evaluate()` batch, on a callback sync in each `evaluate()` and
 step averages the float state that any process assigned in an earlier step.
 A step that assigns such a value for the first time, on any process, runs
 again on every process, Python code included. Later assigns to it do not
-rerun the step.
+rerun the step. `evaluate()` and `predict()` average no state, so a value
+their steps assign can differ between processes, and a sharded one ends up
+with a tile from each process.
 
 These break the contract and hang:
 
