@@ -215,9 +215,6 @@ class Trainer(BaseTrainer):
 
     def _has_sharded_variables(self, optimizer=True):
         """Return whether a model variable, or optimizer one, is sharded."""
-        # No variable is sharded until this process shards one.
-        if not distribution_lib._any_sharded:
-            return False
         # Not cached, since layers added later can bring sharded variables.
         variables = self.variables
         if optimizer:
@@ -227,7 +224,6 @@ class Trainer(BaseTrainer):
     def _gather_group(self):
         """Return the process group when a model variable is sharded."""
         # Reads gather in or out of a scope, so `predict()` votes with this.
-        # Only a group of several processes can shard a variable.
         if not self._has_sharded_variables(optimizer=False):
             return None
         return mx.distributed.init()
@@ -912,8 +908,8 @@ class Trainer(BaseTrainer):
         def chained_step(state, data):
             nonlocal floats
             if _replica_group() is None:
-                # Decided per call, since a step made outside the scope can
-                # run in it. One cached in the scope runs collectives.
+                # Asked per call, since counting the processes would
+                # initialize mlx distributed for a local model.
                 return compiled_step(state, data)
             # The collectives of the step wait for those before it.
             token = distribution_lib._chain

@@ -2,9 +2,8 @@
 
 MLX gives each process one device. The trainer averages the gradients of
 replicated variables over all processes. Processes that read the same data
-shard run the same steps. Each process counts the same, as with
-`tf.distribute`, so when the batches of a step differ in size, a sample in a
-smaller one weighs more.
+shard run the same steps. Each process counts the same, so when the batches
+of a step differ in size, a sample in a smaller one weighs more.
 
 With `ModelParallel`, a variable whose layout names a mesh axis of size
 more than 1 holds only this process's tile. A train step gathers the whole
@@ -290,14 +289,16 @@ def all_mean(values, group):
             chunks.append([])
             size = 0
         chunks[-1].append(i)
-        size += value.nbytes
+        # float16 is sent as float32.
+        size += value.size * max(value.itemsize, 4)
     for chunk in chunks:
         flat = mx.concatenate([values[i].reshape(-1) for i in chunk])
-        dtype = flat.dtype
-        if dtype == mx.float16:
+        if flat.dtype == mx.float16:
             # The sum can pass the float16 max before the division.
-            flat = flat.astype(mx.float32)
-        total = (all_sum(flat, group) / group.size()).astype(dtype)
+            total = all_sum(flat.astype(mx.float32), group) / group.size()
+            total = total.astype(mx.float16)
+        else:
+            total = all_sum(flat, group) / group.size()
         offsets = itertools.accumulate(values[i].size for i in chunk[:-1])
         for i, part in zip(chunk, mx.split(total, list(offsets))):
             values[i] = part.reshape(values[i].shape)
@@ -388,13 +389,8 @@ def distribute_tensor(tensor, layout):
     return tensor
 
 
-# Whether this process has sharded a variable, so local models skip looking.
-_any_sharded = False
-
-
 def get_shard(layout, shape, path):
     """Return the tile of a variable this process holds, `None` if whole."""
-    global _any_sharded
     received = f"Received: path={path}, shape={shape}, layout={layout}"
     _check_layout(layout, shape, received)
     if not _is_sharded(layout):
@@ -409,9 +405,7 @@ def get_shard(layout, shape, path):
                 "Each sharded dimension must split evenly over its device "
                 f"mesh axis. {received}"
             )
-    shard = _Shard(shape, axes, mesh)
-    _any_sharded = True
-    return shard
+    return _Shard(shape, axes, mesh)
 
 
 class _Shard:
