@@ -2208,18 +2208,6 @@ def nanpercentile(x, q, axis=None, method="linear", keepdims=False):
     return nanquantile(x, q / 100, axis=axis, method=method, keepdims=keepdims)
 
 
-def nanprod(x, axis=None, keepdims=False):
-    x = convert_to_tensor(x)
-    dtype = _widen_reduce_int_dtype(result_type(x.dtype))
-    if "float" in standardize_dtype(x.dtype):
-        x = mx.where(mx.isnan(x), 1, x)
-    return mx.prod(
-        x.astype(to_mlx_dtype(dtype)),
-        axis=_np_axis(axis),
-        keepdims=keepdims,
-    )
-
-
 def nanquantile(x, q, axis=None, method="linear", keepdims=False):
     x = _quantile_prep(x)
     return _quantile(
