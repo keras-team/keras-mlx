@@ -13,6 +13,7 @@ KerasHub tests listed in
 
 - [Getting started with Keras](https://keras.io/getting_started/)
 - [MLX documentation](https://ml-explore.github.io/mlx/)
+- [Compatibility](#compatibility)
 - [Known limitations](#known-limitations)
 
 ## Quickstart
@@ -93,9 +94,6 @@ Keras MLX is on PyPI as `keras-mlx`, and as an extra of Keras:
 pip install "keras[mlx]>=3.16"
 ```
 
-Keras MLX needs Python 3.11 or later. Its version follows Keras, so
-`keras-mlx` 3.16 goes with Keras 3.16.
-
 The nightly package depends on the Keras nightly. Install it in a fresh
 environment, since a stable `keras` installed later, for example by
 `keras-hub`, replaces the nightly one:
@@ -103,6 +101,24 @@ environment, since a stable `keras` installed later, for example by
 ```shell
 pip install keras-mlx-nightly
 ```
+
+## Compatibility
+
+The Keras MLX version follows Keras, so each release goes with the Keras
+release of the same number.
+
+| Keras MLX | Keras   | MLX             | Python        |
+| --------- | ------- | --------------- | ------------- |
+| 3.16      | 3.16    | 0.32.5 or later | 3.11 or later |
+| nightly   | nightly | 0.32.5 or later | 3.11 or later |
+
+| Platform                                   | Device      | Tested in CI |
+| ------------------------------------------ | ----------- | ------------ |
+| macOS 15 or later on Apple silicon         | GPU (Metal) | Yes          |
+| Linux with glibc 2.39 or later, x86-64     | CPU         | Yes          |
+| Linux with glibc 2.39 or later, arm64      | CPU         | No           |
+
+Windows and Intel Macs are not supported.
 
 ## Configuring your backend
 
