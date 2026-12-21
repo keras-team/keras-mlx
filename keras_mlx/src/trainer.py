@@ -926,6 +926,8 @@ class Trainer(BaseTrainer):
                     break
                 if floats is None:
                     floats = _float_indices(state[1])
+                # Reading the shares alone would split the step into two evals.
+                mx.eval(outputs, new_state, shares)
                 shares = np.asarray(shares)
                 assigned = {floats[i] for i in np.flatnonzero(shares)}
                 if assigned <= set(agreed):
