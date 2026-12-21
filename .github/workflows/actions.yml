@@ -317,7 +317,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install ruff
-        run: pip install ruff
+        run: pip install "$(grep '^ruff==' requirements.txt)"
 
       - name: Check the code format
         run: |
