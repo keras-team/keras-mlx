@@ -20,6 +20,8 @@ updates:
       # Held back on macOS, see requirements.txt.
       - dependency-name: "tensorflow"
       - dependency-name: "onnx"
+      # Dependabot pins the +cpu build, which has no macOS wheels.
+      - dependency-name: "torch"
     groups:
       python:
         patterns:
