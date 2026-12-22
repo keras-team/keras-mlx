@@ -22,7 +22,6 @@ from keras.src.trainers.trainer import BaseTrainer
 from keras.src.utils import traceback_utils
 from keras.src.utils.python_utils import pythonify_logs
 from keras_mlx.src import distribution_lib
-from keras_mlx.src import random as mlx_random
 from keras_mlx.src.ops.core import UnboundedLoopError
 from keras_mlx.src.ops.core import convert_to_numpy
 from keras_mlx.src.ops.core import convert_to_tensor
@@ -89,15 +88,6 @@ def _data_to_mlx(data):
     return tree.map_structure(convert_to_tensor, data, none_is_leaf=False)
 
 
-def _held_by_trainer(shape, dtype=None):
-    # Reading a purged variable calls its initializer, so this is the error.
-    raise RuntimeError(
-        "`fit()`, `evaluate()` or `predict()` holds the model's variables, "
-        "so they can't be read from a data pipeline worker or from a "
-        "callback that calls a layer directly."
-    )
-
-
 class _State:
     """Step outputs kept for callbacks. Not a dict, the tracker walks those."""
 
@@ -140,19 +130,20 @@ class Trainer(BaseTrainer):
         non_trainable_variables = self._mlx_state.non_trainable_variables
         optimizer_variables = self._mlx_state.optimizer_variables
         metrics_variables = self._mlx_state.metrics_variables
-        pairs = []
         if trainable_variables:
-            pairs += zip(self.trainable_variables, trainable_variables)
+            for ref_v, v in zip(self.trainable_variables, trainable_variables):
+                ref_v.assign(v)
         if non_trainable_variables:
-            pairs += zip(self.non_trainable_variables, non_trainable_variables)
+            for ref_v, v in zip(
+                self.non_trainable_variables, non_trainable_variables
+            ):
+                ref_v.assign(v)
         if optimizer_variables:
-            pairs += zip(self.optimizer.variables, optimizer_variables)
+            for ref_v, v in zip(self.optimizer.variables, optimizer_variables):
+                ref_v.assign(v)
         if metrics_variables:
-            pairs += zip(self.metrics_variables, metrics_variables)
-        for ref_v, v in pairs:
-            ref_v.assign(v)
-            if ref_v._initializer is _held_by_trainer:
-                ref_v._initializer = None
+            for ref_v, v in zip(self.metrics_variables, metrics_variables):
+                ref_v.assign(v)
         self._state_synced = True
 
     def _get_mlx_state(
@@ -164,23 +155,21 @@ class Trainer(BaseTrainer):
         purge_model_variables=False,
     ):
         state = []
-        # Wait for a draw in another thread to evaluate the state it assigns.
-        with mlx_random._DRAW_SEED_LOCK:
-            if trainable_variables:
-                state.append([v.value for v in self.trainable_variables])
-            if non_trainable_variables:
-                state.append([v.value for v in self.non_trainable_variables])
-            if optimizer_variables:
-                state.append([v.value for v in self.optimizer.variables])
-            if metrics_variables:
-                state.append([v.value for v in self.metrics_variables])
-            if purge_model_variables:
-                self._purge_model_variables(
-                    trainable_variables=trainable_variables,
-                    non_trainable_variables=non_trainable_variables,
-                    optimizer_variables=optimizer_variables,
-                    metric_variables=metrics_variables,
-                )
+        if trainable_variables:
+            state.append([v.value for v in self.trainable_variables])
+        if non_trainable_variables:
+            state.append([v.value for v in self.non_trainable_variables])
+        if optimizer_variables:
+            state.append([v.value for v in self.optimizer.variables])
+        if metrics_variables:
+            state.append([v.value for v in self.metrics_variables])
+        if purge_model_variables:
+            self._purge_model_variables(
+                trainable_variables=trainable_variables,
+                non_trainable_variables=non_trainable_variables,
+                optimizer_variables=optimizer_variables,
+                metric_variables=metrics_variables,
+            )
         return tuple(state)
 
     def _purge_model_variables(
@@ -200,20 +189,18 @@ class Trainer(BaseTrainer):
         When finished updating the model variables by training, then we can
         reattach them to the model with `state_sync()`.
         """
-        variables = []
         if trainable_variables:
-            variables += self.trainable_variables
+            for v in self.trainable_variables:
+                v._value = None
         if non_trainable_variables:
-            variables += self.non_trainable_variables
+            for v in self.non_trainable_variables:
+                v._value = None
         if optimizer_variables:
-            variables += self.optimizer.variables
+            for v in self.optimizer.variables:
+                v._value = None
         if metric_variables:
-            variables += self.metrics_variables
-        for v in variables:
-            v._value = None
-            # A variable deferred inside a scope keeps its own initializer.
-            if v._initializer is None:
-                v._initializer = _held_by_trainer
+            for v in self.metrics_variables:
+                v._value = None
 
     def compute_loss_and_updates(
         self,

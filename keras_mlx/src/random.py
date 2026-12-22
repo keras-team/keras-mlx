@@ -6,7 +6,6 @@ import mlx.core as mx
 
 from keras.src.backend import config
 from keras.src.backend.common import global_state
-from keras.src.backend.common.stateless_scope import get_stateless_scope
 from keras.src.backend.common.stateless_scope import in_stateless_scope
 from keras.src.random.seed_generator import SeedGenerator
 from keras.src.random.seed_generator import draw_seed
@@ -24,23 +23,8 @@ GAMMA_ROUNDS = 24
 _TRACING_COMPILED_STEP = "mlx_tracing_compiled_step"
 
 # Only the drawing thread can evaluate the lazy state it assigns, so draws
-# take turns. Reentrant, a deferred initializer can draw in a trainer read.
+# take turns. Reentrant, a custom `next` can draw from another generator.
 _DRAW_SEED_LOCK = threading.RLock()
-
-
-def _in_mapping(variable):
-    if not in_stateless_scope():
-        return False
-    return get_stateless_scope().get_current_value(variable) is not None
-
-
-def _evaluate_seed_state(seed_generator):
-    try:
-        mx.eval(seed_generator.state._value)
-    except ValueError as e:
-        # MLX refuses an eval under compile or vmap and has no check for it.
-        if "during function transformations" not in str(e):
-            raise
 
 
 def seed_dtype():
@@ -82,18 +66,17 @@ def mlx_draw_seed(seed):
             "out = keras.random.normal(shape=(1,), seed=self.seed_generator)\n"
             "```"
         )
-    if not isinstance(seed, SeedGenerator) or _in_mapping(seed.state):
-        # Ints, mapped states and the per thread global generator need no lock.
+    if not isinstance(seed, SeedGenerator):
         return draw_seed(seed)
-    # A scope reads an unmapped state from the shared variable, so it waits.
+    # A scope reads a state it doesn't map from the shared variable, so it
+    # takes the lock too.
     with _DRAW_SEED_LOCK:
-        try:
-            return draw_seed(seed)
-        finally:
-            if not in_stateless_scope():
-                # Other threads read the state. A scope keeps it in this
-                # thread, and the trainer evaluates it after the step.
-                _evaluate_seed_state(seed)
+        drawn = draw_seed(seed)
+        if not in_stateless_scope():
+            # MLX can't evaluate a state traced by compile or vmap.
+            with contextlib.suppress(ValueError):
+                mx.async_eval(seed.state.value)
+        return drawn
 
 
 def normal(shape, mean=0.0, stddev=1.0, dtype=None, seed=None):
