@@ -6,7 +6,6 @@ import numpy as np
 from keras.src.backend.common import result_type
 from keras.src.backend.common import standardize_dtype
 from keras.src.backend.common.backend_utils import canonicalize_axis
-from keras.src.utils.module_utils import scipy
 from keras_mlx.src.ops.core import cast
 from keras_mlx.src.ops.core import convert_to_tensor
 from keras_mlx.src.ops.core import int_dtype_of_size
@@ -328,8 +327,22 @@ def _padded_window(window, sequence_length, l_pad, r_pad, dtype):
     if window is None:
         return mx.ones(sequence_length + l_pad + r_pad, dtype=dtype)
     if isinstance(window, str):
-        # scipy's window matches the jax precision.
-        win = scipy.signal.get_window(window, sequence_length)
+        if window not in {"hann", "hamming"}:
+            raise ValueError(
+                "If a string is passed to `window`, it must be one of "
+                f'`"hann"`, `"hamming"`. Received: window={window}'
+            )
+        if sequence_length < 1:
+            raise ValueError(
+                "`sequence_length` must be at least 1. "
+                f"Received: sequence_length={sequence_length}"
+            )
+        window_fn = np.hanning if window == "hann" else np.hamming
+        # Drop the last sample for a periodic window, except at length 1 where
+        # that leaves 0 for hann.
+        win = np.ones(1)
+        if sequence_length > 1:
+            win = window_fn(sequence_length + 1)[:-1]
     else:
         win = window
     win = convert_to_tensor(win, dtype=dtype)
@@ -355,12 +368,6 @@ def stft(
             f"Received: sequence_length={sequence_length}, "
             f"fft_length={fft_length}"
         )
-    if isinstance(window, str):
-        if window not in {"hann", "hamming"}:
-            raise ValueError(
-                "If a string is passed to `window`, it must be one of "
-                f'`"hann"`, `"hamming"`. Received: window={window}'
-            )
     x = convert_to_tensor(x)
 
     if center:
