@@ -302,8 +302,8 @@ jobs:
         run: bash keras-mlx/.github/workflows/scripts/failed_tests.sh "$RUNNER_TEMP/pytest.log" >> "$GITHUB_OUTPUT"
 
   run_python_smoke_tests:
-    # The other jobs run on Python 3.11. TensorFlow 2.19.1, which macOS is
-    # held at, has no wheels for 3.13, so this only takes mlx from requirements.txt.
+    # TensorFlow 2.19.1, which macOS is held at, has no wheels for 3.13, so
+    # this only takes mlx from requirements.txt.
     name: Smoke test on ${{ matrix.os }}, Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
