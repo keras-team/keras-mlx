@@ -986,7 +986,8 @@ def ones_like(x, dtype=None):
 
 def outer(x1, x2):
     x1, x2 = _promote(x1, x2)
-    return mx.outer(x1, x2)
+    # mlx 0.33 rejects inputs that are not 1-D. numpy flattens them.
+    return mx.outer(mx.flatten(x1), mx.flatten(x2))
 
 
 def _wrap_pad(x, pad_width):
