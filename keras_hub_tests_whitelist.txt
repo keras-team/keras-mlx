@@ -10,6 +10,7 @@
 # - export: the HF exporter saves transposed views in buffer order, the numpy
 #   backend fails too.
 # - grain: keras-hub's Grain device lookup has no mlx branch.
+# - int64: the backend stores int64 as int32, as jax does without x64.
 # - moonshine: off by 3e-6 from tf on the Linux CPU build.
 # - slow: takes minutes on the Linux CPU wheel, where mlx convolutions are
 #   slow.
@@ -646,7 +647,36 @@ keras_hub/src/utils/pipeline_model_test.py
 keras_hub/src/utils/preset_utils_test.py
 keras_hub/src/utils/python_utils_test.py
 keras_hub/src/utils/random_utils_test.py
-keras_hub/src/utils/tensor_utils_test.py
+# Left out, int64: test_non_int32_token_ids_int64
+keras_hub/src/utils/tensor_utils_test.py::CanonicalizePythonInputsTest
+keras_hub/src/utils/tensor_utils_test.py::CasefoldUtf8Test
+keras_hub/src/utils/tensor_utils_test.py::ConvertHelpers
+keras_hub/src/utils/tensor_utils_test.py::ConvertToRaggedBatch
+keras_hub/src/utils/tensor_utils_test.py::GetDecodeErrorsNameTest
+keras_hub/src/utils/tensor_utils_test.py::GrainOutputsTest
+keras_hub/src/utils/tensor_utils_test.py::IsFloatDtypeTest
+keras_hub/src/utils/tensor_utils_test.py::MaskedAnyEqualTest
+keras_hub/src/utils/tensor_utils_test.py::TargetGatherTest
+keras_hub/src/utils/tensor_utils_test.py::TensorToListTest
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_dense_tensor_ids_to_strip
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_invalid_rank_and_ragged_masks
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_list_and_backend_tensor_masks
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_matches_strip_to_ragged_tf
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_non_binary_numpy_masks
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_non_int32_token_ids_float32
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_non_int32_token_ids_uint32
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_numpy_mask_dtypes_float32
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_numpy_mask_dtypes_int32
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_numpy_mask_dtypes_int64
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_ragged_tensor_edge_cases
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_ragged_tensor_invalid_inputs
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_ragged_tensor_mask_dtypes_bool
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_ragged_tensor_mask_dtypes_float32
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_ragged_tensor_mask_dtypes_int32
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_ragged_tensor_mask_dtypes_int64
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_ragged_tensor_mixed_dense_inputs
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_ragged_tensor_non_binary_masks
+keras_hub/src/utils/tensor_utils_test.py::StripToRaggedPythonTest::test_strip_to_ragged_backend_tensors
 keras_hub/src/utils/transformers/convert_diffusion_gemma_test.py
 keras_hub/src/utils/transformers/convert_dinov2_test.py
 keras_hub/src/utils/transformers/convert_dinov3_test.py
