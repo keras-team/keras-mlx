@@ -640,7 +640,7 @@ def tracing_export():
         global_state.set_global_attribute(_TRACING_EXPORT, previous)
 
 
-class _custom_function(mx.custom_function):
+class custom_function(mx.custom_function):
     """`mx.custom_function` that can be exported. mlx can't save a vjp."""
 
     def __init__(self, f):
@@ -657,7 +657,7 @@ class UnboundedLoopError(ValueError):
     """A traced `while_loop` has no bound to unroll. The trainer catches it."""
 
 
-@_custom_function
+@custom_function
 def _stop_gradient_unless(pred, x):
     return x
 
@@ -778,7 +778,7 @@ def stop_gradient(variable):
     return mx.stop_gradient(convert_to_tensor(variable))
 
 
-@_custom_function
+@custom_function
 def _unstack_leading(x):
     return tuple(x)
 
@@ -1020,7 +1020,7 @@ class custom_gradient:
 
         grad_fn_slot = [None]
 
-        @_custom_function
+        @custom_function
         def call(*primals):
             outputs, grad_fn = fun(*primals, **kwargs)
             grad_fn_slot[0] = grad_fn

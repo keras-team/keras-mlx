@@ -142,9 +142,9 @@ class ExportTest(testing.TestCase):
         path = self._path()
         export_model(model, path, verbose=False)
         fn, metadata = mx.import_function(path, return_metadata=True)
-        metadata = json.loads(metadata)
-        self.assertEqual([i["name"] for i in metadata["inputs"]], ["a", "b"])
-        self.assertEqual([o["name"] for o in metadata["outputs"]], ["x", "y"])
+        (signature,) = json.loads(metadata)["signatures"]
+        self.assertEqual([i["name"] for i in signature["inputs"]], ["a", "b"])
+        self.assertEqual([o["name"] for o in signature["outputs"]], ["x", "y"])
         inputs = {
             "a": np.ones((1, 4), "float32"),
             "b": np.array([[1, 3]], "int32"),
@@ -163,9 +163,9 @@ class ExportTest(testing.TestCase):
         export_model(
             model,
             path,
-            input_signature=[
-                keras.InputSpec(shape=(None, 7, 4), dtype="float32")
-            ],
+            input_signature=keras.InputSpec(
+                shape=(None, 7, 4), dtype="float32"
+            ),
             verbose=False,
         )
         x = np.ones((1, 7, 4), "float32")
@@ -207,12 +207,202 @@ class ExportTest(testing.TestCase):
         with self.assertRaisesRegex(ValueError, "assigns variables"):
             export_model(model, self._path())
 
+    def test_metadata_for_each_batch_size(self):
+        inputs = keras.Input((4,), dtype="int64", name="ids")
+        model = keras.Model(inputs, keras.layers.Embedding(5, 3)(inputs))
+        path = self._path()
+        export_model(model, path, batch_sizes=[1, 3], verbose=False)
+        fn, metadata = mx.import_function(path, return_metadata=True)
+        for n, signature in zip([1, 3], json.loads(metadata)["signatures"]):
+            (x,), (y,) = signature["inputs"], signature["outputs"]
+            self.assertEqual(x["shape"], [n, 4])
+            self.assertEqual(y["shape"], [n, 4, 3])
+            self.assertTrue(y["name"])
+            fn(mx.zeros(x["shape"], dtype=getattr(mx, x["dtype"])))
+
+    def test_fixed_batch_size(self):
+        inputs = keras.Input((4,), batch_size=5)
+        outputs = keras.ops.reshape(keras.layers.Dense(3)(inputs), (5, 3, 1))
+        model = keras.Model(inputs, outputs)
+        path = self._path()
+        export_model(model, path, verbose=False)
+        x = np.ones((5, 4), "float32")
+        (outputs,) = mx.import_function(path)(mx.array(x))
+        self.assertAllClose(outputs, model(x), atol=1e-5)
+
+    def test_inputs_with_different_batch_sizes(self):
+        a = keras.Input((3,), batch_size=1)
+        b = keras.Input((3,), batch_size=4)
+        model = keras.Model([a, b], keras.ops.add(a, b))
+        path = self._path()
+        x, y = np.ones((1, 3), "float32"), np.ones((4, 3), "float32")
+        for batch_sizes in (None, 4):
+            export_model(model, path, batch_sizes=batch_sizes, verbose=False)
+            (outputs,) = mx.import_function(path)(mx.array(x), mx.array(y))
+            self.assertAllClose(outputs, model([x, y]))
+
+        b = keras.Input((3,))
+        model = keras.Model([a, b], keras.ops.add(a, b))
+        export_model(model, path, batch_sizes=[2, 4], verbose=False)
+        (outputs,) = mx.import_function(path)(mx.array(x), mx.array(y))
+        self.assertAllClose(outputs, model([x, y]))
+
+    def test_exports_inference_mode(self):
+        class Scale(keras.layers.Layer):
+            def call(self, x, training=True):
+                return x * 100 if training else x
+
+        model = keras.Sequential(
+            [
+                keras.Input((8, 8, 3)),
+                keras.layers.RandomFlip(),
+                Scale(),
+            ]
+        )
+        path = self._path()
+        export_model(model, path, verbose=False)
+        (x,) = self._random_inputs(model, 1)
+        (outputs,) = mx.import_function(path)(mx.array(x))
+        self.assertAllClose(outputs, x)
+
+    def test_det_and_inv(self):
+        for op in (keras.ops.det, keras.ops.inv):
+            with self.subTest(op.__name__):
+                inputs = keras.Input((4, 4))
+                model = keras.Model(inputs, op(inputs))
+                path = self._path()
+                export_model(model, path, verbose=False)
+                (x,) = self._random_inputs(model, 1)
+                (outputs,) = mx.import_function(path)(mx.array(x))
+                self.assertAllClose(outputs, model(x), atol=1e-3)
+
+    def test_constants_that_are_not_contiguous(self):
+        class Constant(keras.layers.Layer):
+            def __init__(self, get_value):
+                super().__init__()
+                self.get_value = get_value
+
+            def call(self, x):
+                return x * keras.ops.cast(self.get_value(), x.dtype)
+
+        class Held(Constant):
+            def __init__(self, get_value):
+                super().__init__(get_value)
+                self.value = get_value()
+                self.get_value = lambda: self.value
+
+        kernel = mx.array(np.arange(9.0).reshape(3, 3))
+        for value in (
+            kernel.T,
+            kernel.astype(mx.bfloat16).T,
+            mx.broadcast_to(mx.array(2.0), (3, 3)),
+        ):
+            mx.eval(value)
+            path = self._path()
+            # The export doesn't see an array that only a closure holds.
+            model = keras.Sequential(
+                [keras.Input((3, 3)), Constant(lambda: value)]
+            )
+            with self.assertRaisesRegex(ValueError, "mx.contiguous"):
+                export_model(model, path, verbose=False)
+            self.assertEqual(os.listdir(os.path.dirname(path)), [])
+            model = keras.Sequential([keras.Input((3, 3)), Held(lambda: value)])
+            export_model(model, path, verbose=False)
+            (x,) = self._random_inputs(model, 1)
+            (outputs,) = mx.import_function(path)(mx.array(x))
+            self.assertAllClose(outputs, model(x))
+
+    def test_normalization(self):
+        model = keras.Sequential(
+            [
+                keras.Input((4, 4, 3)),
+                keras.layers.Normalization(mean=127.5, variance=127.5**2),
+            ]
+        )
+        path = self._path()
+        export_model(model, path, verbose=False)
+        (x,) = self._random_inputs(model, 1)
+        (outputs,) = mx.import_function(path)(mx.array(x))
+        self.assertAllClose(outputs, model(x))
+
+    def test_wrong_outputs_are_not_saved(self):
+        class StraightThrough(keras.layers.Layer):
+            def __init__(self, scale):
+                super().__init__()
+                self.scale = scale
+
+            def call(self, x):
+                @keras.ops.custom_gradient
+                def relu(x):
+                    return (
+                        keras.ops.relu(x),
+                        lambda *args, upstream=None: (
+                            args[0] if args else upstream
+                        ),
+                    )
+
+                return mx.grad(lambda x: relu(x).sum())(x) * self.scale
+
+        for scale in (1.0, 1e-6):
+            model = keras.Sequential(
+                [keras.Input((8,)), StraightThrough(scale)]
+            )
+            path = self._path()
+            with self.assertRaisesRegex(RuntimeError, "does not give"):
+                export_model(model, path, verbose=False)
+            self.assertEqual(os.listdir(os.path.dirname(path)), [])
+
+    def test_model_that_fails_on_random_inputs(self):
+        inputs = keras.Input((3, 3))
+        model = keras.Model(inputs, keras.ops.cholesky(inputs))
+        path = self._path()
+        with self.assertWarnsRegex(UserWarning, "not checked"):
+            export_model(model, path, batch_sizes=[1, 2], verbose=False)
+        x = np.stack([np.eye(3, dtype="float32") * 4] * 2)
+        (outputs,) = mx.import_function(path)(mx.array(x))
+        self.assertAllClose(outputs, model(x))
+
+    def test_other_files_are_kept(self):
+        path = self._path("net.mlxfn")
+        other = path.replace("net.", "net.partial.")
+        export_model(_mlp(), other, verbose=False)
+        export_model(_mlp(), path, verbose=False)
+        self.assertEqual(
+            sorted(os.listdir(os.path.dirname(path))),
+            ["net.mlxfn", "net.partial.mlxfn"],
+        )
+
+    def test_train_after_export_with_a_kept_array(self):
+        class Keep(keras.layers.Layer):
+            def __init__(self):
+                super().__init__()
+                self.first = mx.zeros(4)
+
+            def call(self, x, training=False):
+                self.last = x * 2
+                if not training:
+                    self.first[:] = x[0]
+                return x
+
+        model = keras.Sequential(
+            [keras.Input((4,)), Keep(), keras.layers.Dense(1)]
+        )
+        model.compile(optimizer="sgd", loss="mse")
+        model.train_on_batch(np.ones((2, 4)), np.ones((2, 1)))
+        export_model(model, self._path(), verbose=False)
+        # A new batch size traces the step again.
+        model.train_on_batch(np.ones((3, 4)), np.ones((3, 1)))
+
     def test_wrong_arguments(self):
         model = _mlp()
         with self.assertRaisesRegex(ValueError, "must end with '.mlxfn'"):
             export_model(model, self._path("model"))
         with self.assertRaisesRegex(ValueError, "no duplicates"):
             export_model(model, self._path(), batch_sizes=[2, 2])
+        with self.assertRaisesRegex(TypeError, "must be a `keras.Model`"):
+            export_model(keras.layers.Dense(2), self._path())
+        with self.assertRaises(TypeError):
+            export_model(model, self._path(), batch_sizes=[2.8])
 
     def test_model_still_trains(self):
         model = _lstm()

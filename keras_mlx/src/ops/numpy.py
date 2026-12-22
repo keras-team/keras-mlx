@@ -20,6 +20,7 @@ from keras_mlx.src.ops.core import cast
 from keras_mlx.src.ops.core import convert_operand
 from keras_mlx.src.ops.core import convert_to_tensor
 from keras_mlx.src.ops.core import convert_to_tensors
+from keras_mlx.src.ops.core import custom_function
 from keras_mlx.src.ops.core import int_dtype_of_size
 from keras_mlx.src.ops.core import is_tensor
 from keras_mlx.src.ops.core import lapack_float
@@ -1614,7 +1615,7 @@ def select(condlist, choicelist, default=0):
     return x
 
 
-@mx.custom_function
+@custom_function
 def _lu_slogdet(x):
     # An exact zero pivot gives sign 0 and log(0) = -inf, which the eigenvalue
     # product cannot, and no complex division is needed.
