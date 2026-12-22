@@ -1,4 +1,5 @@
 import builtins
+import contextlib
 import functools
 import warnings
 
@@ -9,6 +10,7 @@ import numpy as np
 from keras.src import tree
 from keras.src.backend.common import KerasVariable as Variable
 from keras.src.backend.common import dtypes
+from keras.src.backend.common import global_state
 from keras.src.backend.common import result_type
 from keras.src.backend.common import standardize_dtype
 from keras.src.backend.common.backend_utils import slice_along_axis
@@ -22,6 +24,9 @@ try:
     import h5py
 except ImportError:
     h5py = None
+
+# Set per thread while a model is traced for `keras_mlx.export`.
+_TRACING_EXPORT = "mlx_tracing_export"
 
 MLX_DTYPES = {
     "float16": mx.float16,
@@ -625,11 +630,34 @@ def switch(index, branches, *operands):
     )
 
 
+@contextlib.contextmanager
+def tracing_export():
+    previous = global_state.get_global_attribute(_TRACING_EXPORT)
+    global_state.set_global_attribute(_TRACING_EXPORT, True)
+    try:
+        yield
+    finally:
+        global_state.set_global_attribute(_TRACING_EXPORT, previous)
+
+
+class _custom_function(mx.custom_function):
+    """`mx.custom_function` that can be exported. mlx can't save a vjp."""
+
+    def __init__(self, f):
+        super().__init__(f)
+        self._fun = f
+
+    def __call__(self, *args):
+        if global_state.get_global_attribute(_TRACING_EXPORT):
+            return self._fun(*args)
+        return super().__call__(*args)
+
+
 class UnboundedLoopError(ValueError):
     """A traced `while_loop` has no bound to unroll. The trainer catches it."""
 
 
-@mx.custom_function
+@_custom_function
 def _stop_gradient_unless(pred, x):
     return x
 
@@ -750,7 +778,7 @@ def stop_gradient(variable):
     return mx.stop_gradient(convert_to_tensor(variable))
 
 
-@mx.custom_function
+@_custom_function
 def _unstack_leading(x):
     return tuple(x)
 
@@ -992,7 +1020,7 @@ class custom_gradient:
 
         grad_fn_slot = [None]
 
-        @mx.custom_function
+        @_custom_function
         def call(*primals):
             outputs, grad_fn = fun(*primals, **kwargs)
             grad_fn_slot[0] = grad_fn
