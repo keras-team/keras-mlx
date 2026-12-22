@@ -1,4 +1,5 @@
 import builtins
+import contextlib
 import functools
 import warnings
 
@@ -9,6 +10,7 @@ import numpy as np
 from keras.src import tree
 from keras.src.backend.common import KerasVariable as Variable
 from keras.src.backend.common import dtypes
+from keras.src.backend.common import global_state
 from keras.src.backend.common import result_type
 from keras.src.backend.common import standardize_dtype
 from keras.src.backend.common.backend_utils import slice_along_axis
@@ -173,6 +175,17 @@ def _list_to_tensor(x, mlx_dtype):
         # mlx infers int64 for Python ints past int32.
         _check_list_ints(tree.flatten(x), target)
     return convert_to_tensor(result, dtype=target)
+
+
+@contextlib.contextmanager
+def thread_flag(name):
+    """Set the global attribute `name` to `True`, for this thread only."""
+    previous = global_state.get_global_attribute(name)
+    global_state.set_global_attribute(name, True)
+    try:
+        yield
+    finally:
+        global_state.set_global_attribute(name, previous)
 
 
 def convert_to_tensor(x, dtype=None, sparse=None, ragged=None):

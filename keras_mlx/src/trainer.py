@@ -25,6 +25,7 @@ from keras_mlx.src import distribution_lib
 from keras_mlx.src.ops.core import UnboundedLoopError
 from keras_mlx.src.ops.core import convert_to_numpy
 from keras_mlx.src.ops.core import convert_to_tensor
+from keras_mlx.src.ops.nn import fast_kernel_grads
 from keras_mlx.src.random import in_compiled_step
 from keras_mlx.src.random import tracing_compiled_step
 
@@ -310,7 +311,10 @@ class Trainer(BaseTrainer):
             ]
             return outputs
 
-        grad_fn = mx.value_and_grad(loss_and_updates)
+        def grad_fn(*args, **kwargs):
+            # mlx can't export a custom gradient, so only training uses one.
+            with fast_kernel_grads():
+                return mx.value_and_grad(loss_and_updates)(*args, **kwargs)
 
         if trainable_variables:
             (
