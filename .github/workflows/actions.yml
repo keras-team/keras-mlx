@@ -303,7 +303,7 @@ jobs:
 
   run_python_smoke_tests:
     # The other jobs run on Python 3.11. TensorFlow 2.19.1, which macOS is
-    # held at, has no wheels for 3.13, so this skips requirements.txt.
+    # held at, has no wheels for 3.13, so this only takes mlx from requirements.txt.
     name: Smoke test on ${{ matrix.os }}, Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -337,7 +337,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install keras and keras-mlx
-        run: pip install -e keras -e keras-mlx pytest scipy
+        # --no-deps because a release branch requires a stable keras.
+        run: |
+          pip install -e keras "$(grep '^mlx' keras-mlx/requirements.txt)" pytest scipy
+          pip install --no-deps -e keras-mlx
 
       - name: Run the keras-mlx tests
         working-directory: ./keras
