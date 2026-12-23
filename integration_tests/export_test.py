@@ -412,9 +412,7 @@ class ExportTest(testing.TestCase):
                     export_model(model, path, verbose=False)
                 self.assertEqual(os.listdir(os.path.dirname(path)), [])
 
-        model = keras.Sequential(
-            [keras.Input((1,)), Gradient(reads_an_output)]
-        )
+        model = keras.Sequential([keras.Input((1,)), Gradient(reads_an_output)])
         with self.assertRaises(ValueError):
             export_model(model, path, verbose=False)
         self.assertEqual(os.listdir(os.path.dirname(path)), [])
