@@ -17,8 +17,8 @@ torch==2.16.0
 # Jax.
 jax[cpu]==0.10.2
 
-grain==0.2.11
-array_record==0.7.2
+grain==0.2.19
+array_record==0.10.0
 
 # Testing
 pytest==9.2.0
