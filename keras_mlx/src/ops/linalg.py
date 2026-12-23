@@ -193,11 +193,23 @@ def norm(x, ord=None, axis=None, keepdims=False):
     return output.astype(result_dtype)
 
 
-def inv(a):
-    # Ints and bools are not accepted by the mlx kernels, so promote like jax.
-    a = promote_to_float(a)
+@mx.custom_function
+def _inv(a):
     with mx.stream(mx.cpu):
         return mx.linalg.inv(a)
+
+
+@_inv.vjp
+def _inv_vjp(primals, cotangent, output):
+    # mlx has no vjp for inv. d(inv(a)) = -inv(a) @ da @ inv(a), so the
+    # gradient is the cotangent between two transposed inverses, negated.
+    inv_t = mx.swapaxes(output, -1, -2)
+    return -mx.matmul(mx.matmul(inv_t, cotangent), inv_t)
+
+
+def inv(a):
+    # Ints and bools are not accepted by the mlx kernels, so promote like jax.
+    return _inv(promote_to_float(a))
 
 
 def lstsq(a, b, rcond=None):
