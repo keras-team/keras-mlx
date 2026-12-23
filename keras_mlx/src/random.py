@@ -73,9 +73,11 @@ def mlx_draw_seed(seed):
     with _DRAW_SEED_LOCK:
         drawn = draw_seed(seed)
         if not in_stateless_scope():
-            # MLX can't evaluate a state traced by compile or vmap.
-            with contextlib.suppress(ValueError):
+            try:
                 mx.async_eval(seed.state.value)
+            except ValueError:
+                # MLX can't evaluate a state traced by compile or vmap.
+                pass
         return drawn
 
 
