@@ -28,6 +28,7 @@ from keras_mlx.src import distribution_lib
 from keras_mlx.src.ops.core import UnboundedLoopError
 from keras_mlx.src.ops.core import convert_to_numpy
 from keras_mlx.src.ops.core import convert_to_tensor
+from keras_mlx.src.random import in_compiled_step
 from keras_mlx.src.random import tracing_compiled_step
 from keras_mlx.src.variable import tile_shapes
 
@@ -861,45 +862,52 @@ class Trainer(BaseTrainer):
             shares = mx.zeros((0,))
         return outputs, state, distribution_lib._chain, shares
 
-    def _compile_step(self, step, averages_state=False):
-        if self.run_eagerly or not self.jit_compile:
-            compiled = None
-        else:
-            flagged_step = _with_tracing_flag(step)
+    def _mx_compile(self, function):
+        # `mx.compile` for a function that runs the layers of the model.
+        flagged_function = _with_tracing_flag(function)
 
-            def step_with_evaluated_arrays(state, data, *chain):
-                # Runs on every trace. A later adapt() is seen on the next
-                # trace.
-                before = self._captured_arrays()
-                self._eval_captured_arrays(before)
+        def function_with_evaluated_arrays(*args):
+            # Runs on every trace. A later adapt() is seen on the next trace.
+            before = self._captured_arrays()
+            self._eval_captured_arrays(before)
+            try:
+                return flagged_function(*args)
+            finally:
+                self._record_trace_arrays(before)
+
+        compiled = mx.compile(function_with_evaluated_arrays)
+
+        def compiled_function(*args):
+            if self.jit_compile:
                 try:
-                    if not chain:
-                        return flagged_step(state, data)
-                    # The agreed indices are only part of the cache key.
-                    token, _ = chain
-                    with distribution_lib._traced_chain(token):
-                        return self._chained_step(flagged_step, state, data)
-                finally:
-                    self._record_trace_arrays(before)
-
-            compiled = mx.compile(step_with_evaluated_arrays)
-
-        def compiled_step(state, data, *chain):
-            if compiled is not None and self.jit_compile:
-                try:
-                    return compiled(state, data, *chain)
+                    return compiled(*args)
                 except UnboundedLoopError as e:
-                    # Every step function of the model reads this.
+                    # Every compiled function of the model reads this.
                     self.jit_compile = False
                     warnings.warn(
                         f"{e} The model runs without `mx.compile`. Pass "
                         "`maximum_iterations`, or `jit_compile=False` to "
                         "`compile()`, to silence this warning."
                     )
+            return function(*args)
+
+        return compiled_function
+
+    def _compile_step(self, step, averages_state=False):
+        def run_step(state, data, *chain):
             if not chain:
                 return step(state, data)
-            # The same collectives in the same order as the compiled step.
-            return self._chained_step(step, state, data)
+            if not in_compiled_step():
+                # The same collectives in the same order as the compiled step.
+                return self._chained_step(step, state, data)
+            # The agreed indices are only part of the cache key.
+            token, _ = chain
+            with distribution_lib._traced_chain(token):
+                return self._chained_step(step, state, data)
+
+        compiled_step = run_step
+        if self.jit_compile and not self.run_eagerly:
+            compiled_step = self._mx_compile(run_step)
 
         # Indices of the float non-trainable values the shares cover. New
         # variables make a new train function, so they are found once.
