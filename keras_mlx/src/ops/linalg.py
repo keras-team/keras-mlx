@@ -207,6 +207,12 @@ def _inv_vjp(primals, cotangent, output):
     return -mx.matmul(mx.matmul(inv_t, cotangent), inv_t)
 
 
+@_inv.vmap
+def _inv_vmap(inputs, axes):
+    # inv already takes batches, so the mapped axis becomes a batch axis.
+    return _inv(mx.moveaxis(inputs, axes, 0)), 0
+
+
 def inv(a):
     # Ints and bools are not accepted by the mlx kernels, so promote like jax.
     return _inv(promote_to_float(a))

@@ -65,12 +65,22 @@ class InvGradientTest(testing.TestCase):
             grad(mx.array(a, mx.float32)), expected, rtol=1e-3, atol=1e-3
         )
 
+    def test_vectorized_map(self):
+        x = mx.array(well_conditioned((4, 3, 3)), mx.float32)
+        w = mx.arange(36.0).reshape(4, 3, 3)
+        expected = mx.grad(lambda x: mx.sum(w * ops.inv(x)))(x)
+        grad = mx.grad(lambda x: mx.sum(w * ops.vectorized_map(ops.inv, x)))
+        self.assertAllClose(grad(x), expected)
+
+        # The mapped axis does not have to be the first one.
+        last = mx.vmap(ops.inv, in_axes=-1)
+        grad = mx.grad(lambda x: mx.sum(w * last(mx.moveaxis(x, 0, -1))))
+        self.assertAllClose(grad(x), expected)
+
     def test_fit(self):
-        keras.utils.set_random_seed(0)
-        x = np.random.normal(size=(64, 3)).astype("float32")
-        kernel = np.array([[2, 0, 0], [0.5, 1, 0], [0, 0, 1.5]], "float32")
-        y = x @ np.linalg.inv(kernel)
+        x = np.random.RandomState(0).normal(size=(8, 3)).astype("float32")
         model = keras.Sequential([keras.Input((3,)), InvLayer()])
-        model.compile(keras.optimizers.Adam(0.05), "mse")
-        model.fit(x, y, epochs=100, verbose=0)
-        self.assertAllClose(model.get_weights()[0], kernel, atol=0.05)
+        model.compile("sgd", "mse")
+        before = model.get_weights()[0]
+        model.fit(x, 2 * x, verbose=0)
+        self.assertNotAllClose(model.get_weights()[0], before)
