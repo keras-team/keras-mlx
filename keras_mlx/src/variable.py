@@ -26,7 +26,12 @@ class Variable(KerasVariable):
         # `get_variable_layout` reads the shape, so set it first.
         self._shape = self._validate_shape(value.shape)
         self._initialize_layout()
-        self._direct_assign(convert_to_tensor(value, dtype=self._dtype))
+        value = convert_to_tensor(value, dtype=self._dtype)
+        if self._layout is not None:
+            # As on jax and torch. Here it only checks the layout against
+            # the shape, so once at creation is enough.
+            value = distribution_lib.distribute_tensor(value, self._layout)
+        self._direct_assign(value)
 
     def _initialize_with_initializer(self, initializer):
         super()._initialize_with_initializer(initializer)

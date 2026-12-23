@@ -986,7 +986,8 @@ def ones_like(x, dtype=None):
 
 def outer(x1, x2):
     x1, x2 = _promote(x1, x2)
-    return mx.outer(x1, x2)
+    # mlx 0.33 rejects inputs that are not 1-D. numpy flattens them.
+    return mx.outer(mx.flatten(x1), mx.flatten(x2))
 
 
 def _wrap_pad(x, pad_width):
@@ -1699,25 +1700,6 @@ def histogram(x, bins=10, range=None):
     counts = counts.at[bin_idx].add(in_range.astype(counts.dtype))
 
     return counts[1:], bin_edges
-
-
-def unravel_index(indices, shape):
-    x = convert_to_tensor(indices)
-    input_dtype = x.dtype
-
-    if None in shape:
-        raise ValueError(
-            f"`shape` argument cannot contain `None`. Received: shape={shape}"
-        )
-
-    # Peel the coordinates off the trailing axis first, so every remainder is
-    # taken against the stride the flat index was built with.
-    coords = []
-    for dim in reversed(shape):
-        coords.append((x % dim).astype(input_dtype))
-        x = x // dim
-
-    return tuple(reversed(coords))
 
 
 def _searchsorted_less(a, b, side):
