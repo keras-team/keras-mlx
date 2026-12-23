@@ -1702,25 +1702,6 @@ def histogram(x, bins=10, range=None):
     return counts[1:], bin_edges
 
 
-def unravel_index(indices, shape):
-    x = convert_to_tensor(indices)
-    input_dtype = x.dtype
-
-    if None in shape:
-        raise ValueError(
-            f"`shape` argument cannot contain `None`. Received: shape={shape}"
-        )
-
-    # Peel the coordinates off the trailing axis first, so every remainder is
-    # taken against the stride the flat index was built with.
-    coords = []
-    for dim in reversed(shape):
-        coords.append((x % dim).astype(input_dtype))
-        x = x // dim
-
-    return tuple(reversed(coords))
-
-
 def _searchsorted_less(a, b, side):
     # Whether a sorts before b, with NaN last and equal to another NaN.
     has_nan = mx.issubdtype(a.dtype, mx.floating) or mx.issubdtype(
