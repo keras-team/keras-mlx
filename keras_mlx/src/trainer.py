@@ -564,37 +564,41 @@ class Trainer(BaseTrainer):
             if key not in before:
                 _TRACE_ARRAYS[key] = value
 
-    def _compile_step(self, step):
-        if self.run_eagerly or not self.jit_compile:
-            return step
-        flagged_step = _with_tracing_flag(step)
+    def _mx_compile(self, function):
+        # `mx.compile` for a function that runs the layers of the model.
+        flagged_function = _with_tracing_flag(function)
 
-        def step_with_evaluated_arrays(state, data):
+        def function_with_evaluated_arrays(*args):
             # Runs on every trace. A later adapt() is seen on the next trace.
             before = self._captured_arrays()
             self._eval_captured_arrays(before)
             try:
-                return flagged_step(state, data)
+                return flagged_function(*args)
             finally:
                 self._record_trace_arrays(before)
 
-        compiled = mx.compile(step_with_evaluated_arrays)
+        compiled = mx.compile(function_with_evaluated_arrays)
 
-        def compiled_step(state, data):
+        def compiled_function(*args):
             if self.jit_compile:
                 try:
-                    return compiled(state, data)
+                    return compiled(*args)
                 except UnboundedLoopError as e:
-                    # Every step function of the model reads this.
+                    # Every compiled function of the model reads this.
                     self.jit_compile = False
                     warnings.warn(
                         f"{e} The model runs without `mx.compile`. Pass "
                         "`maximum_iterations`, or `jit_compile=False` to "
                         "`compile()`, to silence this warning."
                     )
-            return step(state, data)
+            return function(*args)
 
-        return compiled_step
+        return compiled_function
+
+    def _compile_step(self, step):
+        if self.run_eagerly or not self.jit_compile:
+            return step
+        return self._mx_compile(step)
 
     def make_train_function(self, force=False):
         self._broadcast_weights(optimizer=True)
