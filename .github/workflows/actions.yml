@@ -302,6 +302,55 @@ jobs:
         if: always()
         run: bash keras-mlx/.github/workflows/scripts/failed_tests.sh "$RUNNER_TEMP/pytest.log" >> "$GITHUB_OUTPUT"
 
+  run_python_smoke_tests:
+    # TensorFlow 2.19.1, which macOS is held at, has no wheels for 3.13, so
+    # this only takes mlx from requirements.txt.
+    name: Smoke test on ${{ matrix.os }}, Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ['3.13', '3.14']
+
+    env:
+      KERAS_BACKEND: mlx
+
+    steps:
+      - name: Checkout keras-mlx ${{ github.ref }}
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: keras-mlx
+          persist-credentials: false
+
+      - name: Checkout keras
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: keras-team/keras
+          ref: master
+          path: keras
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install keras and keras-mlx
+        # --no-deps because a release branch requires a stable keras.
+        run: |
+          pip install -e keras "$(grep '^mlx' keras-mlx/requirements.txt)" pytest scipy
+          pip install --no-deps -e keras-mlx
+
+      - name: Run the keras-mlx tests
+        working-directory: ./keras
+        env:
+          # See the macOS job above.
+          KERAS_MLX_TEST_CPU_WORKERS: "1"
+        # The tf_data test needs tensorflow.
+        run: python -m pytest ../keras-mlx/integration_tests -k "not tf_data"
+
   format:
     name: Check the code format
     runs-on: ubuntu-latest
@@ -318,7 +367,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install ruff
-        run: pip install ruff
+        run: pip install "$(grep '^ruff==' requirements.txt)"
 
       - name: Check the code format
         run: |

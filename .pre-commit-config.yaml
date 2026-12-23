@@ -1,14 +1,14 @@
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.9.2
+    rev: v0.17.8
     hooks:
-      - id: ruff
+      - id: ruff-check
         args: [--config, pyproject.toml, --fix, .]
         stages: [pre-commit]
       - id: ruff-format
         args: [--config, pyproject.toml, .]
         stages: [pre-commit]
-      - id: ruff
+      - id: ruff-check
         args: [--config, pyproject.toml, .]
         stages: [manual]
       - id: ruff-format
