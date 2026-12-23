@@ -72,7 +72,7 @@ jobs:
               echo "$failed_tests"
               echo '```'
             else
-              echo "No test summary: the run failed before the tests ran, or timed out. See the run log."
+              echo "No test summary: a smoke test failed, or the run failed before the tests ran or timed out. See the run log."
             fi
           } > details.md
 

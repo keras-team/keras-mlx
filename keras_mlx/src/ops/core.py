@@ -1,4 +1,5 @@
 import builtins
+import contextlib
 import functools
 import warnings
 
@@ -9,6 +10,7 @@ import numpy as np
 from keras.src import tree
 from keras.src.backend.common import KerasVariable as Variable
 from keras.src.backend.common import dtypes
+from keras.src.backend.common import global_state
 from keras.src.backend.common import result_type
 from keras.src.backend.common import standardize_dtype
 from keras.src.backend.common.backend_utils import slice_along_axis
@@ -682,12 +684,38 @@ def _run_masked_iterations(cond, body, loop_vars, pred, iterations):
     return loop_vars
 
 
+_BODY_WRAPPER = "mlx_while_loop_body_wrapper"
+
+
+@contextlib.contextmanager
+def wrap_while_loop_body(wrapper):
+    """Applies `wrapper` to the body of each outermost `while_loop`.
+
+    It is set per thread. Loops that run inside a wrapped loop are left
+    alone, as they are part of its body.
+    """
+    previous = global_state.get_global_attribute(_BODY_WRAPPER)
+    global_state.set_global_attribute(_BODY_WRAPPER, wrapper)
+    try:
+        yield
+    finally:
+        global_state.set_global_attribute(_BODY_WRAPPER, previous)
+
+
 def while_loop(
     cond,
     body,
     loop_vars,
     maximum_iterations=None,
 ):
+    wrapper = global_state.get_global_attribute(_BODY_WRAPPER)
+    if wrapper is None:
+        return _while_loop(cond, body, loop_vars, maximum_iterations)
+    with wrap_while_loop_body(None):
+        return _while_loop(cond, wrapper(body), loop_vars, maximum_iterations)
+
+
+def _while_loop(cond, body, loop_vars, maximum_iterations):
     current_iter = 0
     if isinstance(maximum_iterations, mx.array):
         # Comparing against an array would wait for the device every iteration.
