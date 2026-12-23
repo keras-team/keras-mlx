@@ -1,4 +1,3 @@
-import contextlib
 import math
 
 import mlx.core as mx
@@ -9,6 +8,7 @@ from keras.src.random.seed_generator import SeedGenerator  # noqa: F401
 from keras.src.random.seed_generator import draw_seed
 from keras.src.random.seed_generator import make_default_seed  # noqa: F401
 from keras_mlx.src.ops.core import convert_to_tensor
+from keras_mlx.src.ops.core import thread_flag
 from keras_mlx.src.ops.core import to_mlx_dtype
 
 # Rejection rounds for the Marsaglia and Tsang gamma sampler. Acceptance
@@ -26,14 +26,8 @@ def seed_dtype():
     return "uint32"
 
 
-@contextlib.contextmanager
 def tracing_compiled_step():
-    previous = global_state.get_global_attribute(_TRACING_COMPILED_STEP)
-    global_state.set_global_attribute(_TRACING_COMPILED_STEP, True)
-    try:
-        yield
-    finally:
-        global_state.set_global_attribute(_TRACING_COMPILED_STEP, previous)
+    return thread_flag(_TRACING_COMPILED_STEP)
 
 
 def in_compiled_step():

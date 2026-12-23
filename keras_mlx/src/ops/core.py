@@ -177,6 +177,17 @@ def _list_to_tensor(x, mlx_dtype):
     return convert_to_tensor(result, dtype=target)
 
 
+@contextlib.contextmanager
+def thread_flag(name):
+    """Set the global attribute `name` to `True`, for this thread only."""
+    previous = global_state.get_global_attribute(name)
+    global_state.set_global_attribute(name, True)
+    try:
+        yield
+    finally:
+        global_state.set_global_attribute(name, previous)
+
+
 def convert_to_tensor(x, dtype=None, sparse=None, ragged=None):
     if sparse:
         raise ValueError("`sparse=True` is not supported with mlx backend")
