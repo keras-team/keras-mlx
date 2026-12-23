@@ -1,6 +1,8 @@
 import builtins
 import contextlib
 import functools
+import multiprocessing
+import threading
 import warnings
 
 import ml_dtypes
@@ -19,6 +21,7 @@ from keras.src.backend.common.keras_tensor import KerasTensor
 from keras.src.backend.common.stateless_scope import StatelessScope
 from keras.src.backend.common.stateless_scope import get_stateless_scope
 from keras.src.backend.common.symbolic_scope import SymbolicScope
+from keras.src.utils.backend_utils import in_grain_data_pipeline
 
 try:
     import h5py
@@ -1084,4 +1087,12 @@ def device_scope(device_name):
         )
     else:
         mlx_device = device_name
+    if (
+        threading.current_thread() is not threading.main_thread()
+        and multiprocessing.parent_process() is None
+        and in_grain_data_pipeline()
+    ):
+        # mlx has one default device for all threads, so a scope opened by a
+        # worker thread would also move `fit()` to the CPU.
+        return contextlib.nullcontext()
     return mx.stream(mlx_device)
