@@ -1,6 +1,7 @@
 import builtins
 import contextlib
 import functools
+import re
 import warnings
 
 import ml_dtypes
@@ -27,6 +28,8 @@ except ImportError:
 
 # Set per thread while a model is traced for `keras_mlx.export`.
 _TRACING_EXPORT = "mlx_tracing_export"
+# Set per thread once a gradient that an export would replace is computed.
+_CUSTOM_GRADIENT_USED = "mlx_custom_gradient_used"
 
 MLX_DTYPES = {
     "float16": mx.float16,
@@ -648,9 +651,38 @@ class custom_function(mx.custom_function):
         self._fun = f
 
     def __call__(self, *args):
-        if global_state.get_global_attribute(_TRACING_EXPORT):
-            return self._fun(*args)
-        return super().__call__(*args)
+        if not global_state.get_global_attribute(_TRACING_EXPORT):
+            return super().__call__(*args)
+
+        # mlx passes and returns new arrays, so in-place updates and masks
+        # don't leak.
+        def copy(x):
+            return mx.array(x) if isinstance(x, mx.array) else x
+
+        outputs = self._fun(*tree.map_structure(copy, args))
+        return tree.map_structure(copy, outputs)
+
+    def vjp(self, f):
+        @functools.wraps(f)
+        def wrapped(*args):
+            global_state.set_global_attribute(_CUSTOM_GRADIENT_USED, True)
+            return f(*args)
+
+        return super().vjp(wrapped)
+
+
+def uses_custom_gradient(fun, *args):
+    """Return whether `fun` computes a gradient that mlx can't export."""
+    global_state.set_global_attribute(_CUSTOM_GRADIENT_USED, False)
+    # Traced, since `cond` and `while_loop` take other paths on real values.
+    # mx.compile doesn't trace when it is disabled.
+    try:
+        mx.export_function(lambda event: None, fun, *args)
+    except ValueError as e:
+        # The trace is done when mlx refuses a custom function.
+        if not re.search("Unable to .* primitive", str(e)):
+            raise
+    return global_state.get_global_attribute(_CUSTOM_GRADIENT_USED)
 
 
 class UnboundedLoopError(ValueError):
@@ -809,7 +841,8 @@ def _unstack_leading(x):
     return tuple(x)
 
 
-@_unstack_leading.vjp
+# An export can use the plain gradient, which has the same values.
+@functools.partial(mx.custom_function.vjp, _unstack_leading)
 def _unstack_leading_vjp(primals, cotangents, outputs):
     # The slice vjp keeps a full size cotangent per slice alive under
     # mx.compile, stacking them keeps memory linear in the length.

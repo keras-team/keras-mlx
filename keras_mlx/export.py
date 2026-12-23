@@ -22,6 +22,7 @@ from keras.src.utils import io_utils
 from keras.src.version import __version__ as keras_version
 from keras_mlx.src.ops.core import convert_to_tensor
 from keras_mlx.src.ops.core import tracing_export
+from keras_mlx.src.ops.core import uses_custom_gradient
 from keras_mlx.src.random import tracing_compiled_step
 from keras_mlx.src.trainer import _TRACE_ARRAYS
 
@@ -43,6 +44,13 @@ def export_model(
     graph also keeps the device it was traced on, so export on a Mac to run on
     the GPU.
 
+    The model is traced, so an array that a layer stores on itself in `call()`
+    cannot be read afterwards. A compiled `fit()` does the same.
+
+    A model that computes a gradient in its forward pass cannot be exported if
+    that gradient goes through a `custom_gradient` function, a `while_loop`,
+    `det` or `slogdet`.
+
     MLX does not keep the file format stable between releases. Keep the
     `.keras` file, and export with the MLX version that loads the result.
 
@@ -53,8 +61,9 @@ def export_model(
             to `None`, which prints it.
         input_signature: Optional. A list with one structure of
             `keras.InputSpec` per positional argument of the model. Needed
-            when a dimension other than the batch is `None`. Defaults to the
-            inputs the model was built with.
+            when a dimension other than the batch is `None`, or when a
+            subclassed model takes a scalar. Defaults to the inputs the model
+            was built with.
         batch_sizes: `int` or list of `int`. The sizes to trace for a `None`
             batch dimension. The weights are saved once. Defaults to `1`.
 
@@ -82,6 +91,11 @@ def export_model(
             "The model must be a `keras.Model`. "
             f"Received: model={model} of type {type(model)}"
         )
+    if not model.built:
+        raise ValueError(
+            "The model must be built before it is exported. Call it on some "
+            f"data or pass it an `Input` first. Received: model={model}"
+        )
     filepath = os.fspath(filepath)
     if not filepath.endswith(".mlxfn"):
         raise ValueError(
@@ -91,8 +105,7 @@ def export_model(
     if input_signature is None:
         input_signature = get_input_signature(model)
         inputs = getattr(model, "inputs", None) or []
-        fixed = {x.shape[0] for x in inputs}
-        if inputs and (batch_sizes is None or None in fixed or len(fixed) > 1):
+        if inputs:
             # `get_input_signature` drops the batch sizes of the inputs.
             input_signature = tree.pack_sequence_as(
                 input_signature,
@@ -113,6 +126,12 @@ def export_model(
         )
     if batch_sizes is None:
         batch_sizes = 1
+    elif all(None not in spec.shape for spec in specs):
+        raise ValueError(
+            "`batch_sizes` needs an input with a `None` batch dimension. "
+            f"Received: batch_sizes={batch_sizes}, "
+            f"input shapes={[spec.shape for spec in specs]}"
+        )
     if not isinstance(batch_sizes, (list, tuple)):
         batch_sizes = [batch_sizes]
     batch_sizes = [operator.index(n) for n in batch_sizes]
@@ -120,12 +139,6 @@ def export_model(
         raise ValueError(
             "`batch_sizes` must have at least one size and no duplicates. "
             f"Received: batch_sizes={batch_sizes}"
-        )
-    if len(batch_sizes) > 1 and all(None not in spec.shape for spec in specs):
-        raise ValueError(
-            "Several `batch_sizes` need an input with a `None` batch "
-            "dimension. "
-            f"Received: input shapes={[spec.shape for spec in specs]}"
         )
 
     # mlx 0.33.0 saves constants without their strides, so copy the weights and
@@ -160,6 +173,16 @@ def export_model(
         mx.eval(held)
         # Before any tracing, since a layer can update the arrays it returns.
         expected = [_evaluate(fun, sample) for sample in samples]
+        # Check every size, since a layer can branch on the batch size.
+        for sample in samples:
+            if uses_custom_gradient(
+                lambda *inputs: tree.flatten(fun(*inputs)), *sample
+            ):
+                raise NotImplementedError(
+                    "MLX cannot export a model that computes the gradient of "
+                    "a `custom_gradient` function, a `while_loop`, `det` or "
+                    "`slogdet` in its forward pass."
+                )
         _write(filepath, fun, input_signature, samples, expected)
     finally:
         # A layer that updates or keeps an array is left with a tracer, which
@@ -246,8 +269,8 @@ def _write(filepath, fun, input_signature, samples, expected):
             elif not _match(imported(*sample), outputs):
                 raise RuntimeError(
                     "The exported function does not give the outputs of the "
-                    "model. A custom gradient used inside the forward pass "
-                    "is one cause, since MLX cannot export it."
+                    "model. Python state that a layer changes on every call "
+                    "is one cause."
                 )
         os.replace(partial, filepath)
 

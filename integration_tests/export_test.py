@@ -236,10 +236,13 @@ class ExportTest(testing.TestCase):
         model = keras.Model([a, b], keras.ops.add(a, b))
         path = self._path()
         x, y = np.ones((1, 3), "float32"), np.ones((4, 3), "float32")
-        for batch_sizes in (None, 4):
-            export_model(model, path, batch_sizes=batch_sizes, verbose=False)
-            (outputs,) = mx.import_function(path)(mx.array(x), mx.array(y))
-            self.assertAllClose(outputs, model([x, y]))
+        export_model(model, path, verbose=False)
+        (outputs,) = mx.import_function(path)(mx.array(x), mx.array(y))
+        self.assertAllClose(outputs, model([x, y]))
+        for inputs in (a, [a, b]):
+            model = keras.Model(inputs, keras.ops.add(a, 1.0))
+            with self.assertRaisesRegex(ValueError, "input with a `None`"):
+                export_model(model, path, batch_sizes=4)
 
         b = keras.Input((3,))
         model = keras.Model([a, b], keras.ops.add(a, b))
@@ -326,31 +329,169 @@ class ExportTest(testing.TestCase):
         self.assertAllClose(outputs, model(x))
 
     def test_wrong_outputs_are_not_saved(self):
-        class StraightThrough(keras.layers.Layer):
+        class Counter(keras.layers.Layer):
             def __init__(self, scale):
                 super().__init__()
                 self.scale = scale
+                self.calls = 0
 
             def call(self, x):
-                @keras.ops.custom_gradient
-                def relu(x):
-                    return (
-                        keras.ops.relu(x),
-                        lambda *args, upstream=None: (
-                            args[0] if args else upstream
-                        ),
-                    )
-
-                return mx.grad(lambda x: relu(x).sum())(x) * self.scale
+                self.calls += 1
+                return x * self.calls * self.scale
 
         for scale in (1.0, 1e-6):
-            model = keras.Sequential(
-                [keras.Input((8,)), StraightThrough(scale)]
-            )
+            model = keras.Sequential([keras.Input((8,)), Counter(scale)])
             path = self._path()
             with self.assertRaisesRegex(RuntimeError, "does not give"):
                 export_model(model, path, verbose=False)
             self.assertEqual(os.listdir(os.path.dirname(path)), [])
+
+    def test_gradient_in_the_forward_pass(self):
+        class Gradient(keras.layers.Layer):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def call(self, x):
+                return self.fn(x)
+
+        def gradient(fn):
+            return mx.grad(lambda x: fn(x).sum())
+
+        @keras.ops.custom_gradient
+        def relu(x):
+            return keras.ops.relu(x), lambda *args, upstream=None: args[0]
+
+        def loop(x):
+            # Stops at 0.5, before sqrt gets a negative input.
+            return keras.ops.while_loop(
+                lambda x: keras.ops.all(x > 0.5),
+                lambda x: (keras.ops.sqrt(x - 0.4),),
+                (x,),
+                maximum_iterations=3,
+            )[0]
+
+        def in_one_branch(x):
+            return keras.ops.cond(
+                keras.ops.sum(x) < 0, lambda: gradient(relu)(x), lambda: x
+            )
+
+        def with_fallback(x):
+            try:
+                return gradient(relu)(x)
+            except NotImplementedError:
+                return x
+
+        def reads_an_output(x):
+            @keras.ops.custom_gradient
+            def scaled_relu(x):
+                outputs = keras.ops.relu(x), mx.array(1.0)
+                return outputs, lambda *args, upstream=None: args[0][0]
+
+            def scaled(x):
+                y, scale = scaled_relu(x)
+                return y * scale.item()
+
+            return gradient(scaled)(x)
+
+        # The random input is positive, where both gradients of relu are 1.
+        path = self._path()
+        for name, fn, shape in (
+            ("custom_gradient", gradient(relu), (1,)),
+            ("while_loop", gradient(loop), (1,)),
+            ("in_one_branch", in_one_branch, (1,)),
+            ("with_fallback", with_fallback, (1,)),
+            ("det", gradient(keras.ops.det), (4, 4)),
+            ("slogdet", gradient(lambda x: keras.ops.slogdet(x)[1]), (4, 4)),
+        ):
+            with self.subTest(name):
+                model = keras.Sequential([keras.Input(shape), Gradient(fn)])
+                with self.assertRaisesRegex(
+                    NotImplementedError, "gradient of a"
+                ):
+                    export_model(model, path, verbose=False)
+                self.assertEqual(os.listdir(os.path.dirname(path)), [])
+
+        model = keras.Sequential(
+            [keras.Input((1,)), Gradient(reads_an_output)]
+        )
+        with self.assertRaises(ValueError):
+            export_model(model, path, verbose=False)
+        self.assertEqual(os.listdir(os.path.dirname(path)), [])
+
+        # MLX uses the plain gradient of a custom function in jvp and vmap.
+        for name, fn in (
+            ("jvp", lambda x: mx.jvp(relu, [x], [mx.ones_like(x)])[1][0]),
+            ("vmap", gradient(mx.vmap(relu))),
+            ("tanh", gradient(keras.ops.tanh)),
+            ("unstack", gradient(lambda x: keras.ops.unstack(x**2)[0])),
+        ):
+            with self.subTest(name):
+                model = keras.Sequential([keras.Input((3,)), Gradient(fn)])
+                export_model(model, path, verbose=False)
+                x = np.array([[2.0, -1.0, 0.5]], "float32")
+                (outputs,) = mx.import_function(path)(mx.array(x))
+                self.assertAllClose(outputs, model(x))
+
+    def test_custom_functions_copy_their_arrays(self):
+        def double(x):
+            x *= 2.0
+            return x
+
+        @keras.ops.custom_gradient
+        def reverse_gradient(x):
+            return x, lambda *args, upstream=None: -args[0]
+
+        @keras.ops.custom_gradient
+        def double_in_place(x):
+            return double(x), lambda *args, upstream=None: args[0]
+
+        path = self._path()
+        x = keras.Input((2, 1))
+        masked = keras.layers.Masking()(x)
+        for name, outputs in (
+            (
+                "while_loop",
+                keras.ops.while_loop(
+                    lambda x: keras.ops.max(x) < 1.0,
+                    double,
+                    keras.ops.abs(x),
+                    maximum_iterations=3,
+                ),
+            ),
+            (
+                "mask",
+                keras.layers.GlobalAveragePooling1D()(
+                    keras.layers.Lambda(reverse_gradient)(masked)
+                ),
+            ),
+            (
+                "argument",
+                keras.layers.Lambda(lambda x: double_in_place(x) + x)(x),
+            ),
+        ):
+            with self.subTest(name):
+                model = keras.Model(x, outputs)
+                export_model(model, path, verbose=False)
+                sample = np.array([[[0.75], [0.0]]], "float32")
+                (exported,) = mx.import_function(path)(mx.array(sample))
+                self.assertAllClose(exported, model(sample))
+
+    def test_scalar_inputs(self):
+        x = keras.Input((3,))
+        scale = keras.Input(batch_shape=())
+        path = self._path()
+        export_model(keras.Model(scale, scale + 1), path, verbose=False)
+        (outputs,) = mx.import_function(path)(mx.array(2.0))
+        self.assertAllClose(outputs, 3.0)
+        model = keras.Model([x, scale], x * scale)
+        export_model(model, path, batch_sizes=[1, 2], verbose=False)
+        (outputs,) = mx.import_function(path)(mx.ones((2, 3)), mx.array(2.0))
+        self.assertAllClose(outputs, np.full((2, 3), 2.0))
+        x = keras.Input((3,), batch_size=2)
+        model = keras.Model([x, scale], x * scale)
+        with self.assertRaisesRegex(ValueError, "needs an input with a `None`"):
+            export_model(model, path, batch_sizes=4)
 
     def test_model_that_fails_on_random_inputs(self):
         inputs = keras.Input((3, 3))
@@ -403,6 +544,12 @@ class ExportTest(testing.TestCase):
             export_model(keras.layers.Dense(2), self._path())
         with self.assertRaises(TypeError):
             export_model(model, self._path(), batch_sizes=[2.8])
+        with self.assertRaisesRegex(ValueError, "must be built"):
+            export_model(
+                keras.Sequential([keras.layers.Normalization()]),
+                self._path(),
+                input_signature=keras.InputSpec(shape=(1, 1)),
+            )
 
     def test_model_still_trains(self):
         model = _lstm()
