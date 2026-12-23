@@ -3019,7 +3019,8 @@ class DataParallelTest(testing.TestCase):
             self.assertAllClose(
                 result["True_weights"], results[0]["False_weights"]
             )
-        self.assertAllEqual(
+        # A compiled and an eager update can round differently.
+        self.assertAllClose(
             results[0]["True_weights"], results[1]["True_weights"]
         )
 
