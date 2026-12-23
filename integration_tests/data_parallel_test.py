@@ -1980,6 +1980,14 @@ def _free_ports(n):
 
 
 class DataParallelTest(testing.TestCase):
+    def setUp(self):
+        super().setUp()
+        if "KERAS_MLX_TEST_CPU_WORKERS" in os.environ:
+            # Adam turns the rounding of a zero gradient into whole steps, so
+            # train the reference on the device of the workers.
+            self.addCleanup(mx.set_default_device, mx.default_device())
+            mx.set_default_device(mx.cpu)
+
     def tearDown(self):
         keras.distribution.set_distribution(None)
         super().tearDown()
