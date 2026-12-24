@@ -49,7 +49,7 @@ def export_model(
 
     A model that computes a gradient in its forward pass cannot be exported if
     that gradient goes through a `custom_gradient` function, a `while_loop`,
-    `det` or `slogdet`.
+    `det`, `slogdet` or `inv`.
 
     MLX does not keep the file format stable between releases. Keep the
     `.keras` file, and export with the MLX version that loads the result.
@@ -180,8 +180,8 @@ def export_model(
             ):
                 raise NotImplementedError(
                     "MLX cannot export a model that computes the gradient of "
-                    "a `custom_gradient` function, a `while_loop`, `det` or "
-                    "`slogdet` in its forward pass."
+                    "a `custom_gradient` function, a `while_loop`, `det`, "
+                    "`slogdet` or `inv` in its forward pass."
                 )
         _write(filepath, fun, input_signature, samples, expected)
     finally:

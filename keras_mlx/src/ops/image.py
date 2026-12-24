@@ -923,8 +923,9 @@ def compute_homography_matrix(start_points, end_points):
     )
 
     # solve the linear system: coefficient_matrix * homography = target_vector
-    with mx.stream(mx.cpu):
-        homography_matrix = mx.linalg.solve(coefficient_matrix, target_vector)
+    homography_matrix = mx.linalg.solve(
+        coefficient_matrix, target_vector, stream=mx.cpu
+    )
 
     return homography_matrix.squeeze(-1)
 

@@ -1,7 +1,9 @@
 import builtins
 import contextlib
 import functools
+import multiprocessing
 import re
+import threading
 import warnings
 
 import ml_dtypes
@@ -20,6 +22,7 @@ from keras.src.backend.common.keras_tensor import KerasTensor
 from keras.src.backend.common.stateless_scope import StatelessScope
 from keras.src.backend.common.stateless_scope import get_stateless_scope
 from keras.src.backend.common.symbolic_scope import SymbolicScope
+from keras.src.utils.backend_utils import in_grain_data_pipeline
 
 try:
     import h5py
@@ -181,6 +184,17 @@ def _list_to_tensor(x, mlx_dtype):
         # mlx infers int64 for Python ints past int32.
         _check_list_ints(tree.flatten(x), target)
     return convert_to_tensor(result, dtype=target)
+
+
+@contextlib.contextmanager
+def thread_flag(name):
+    """Set the global attribute `name` to `True`, for this thread only."""
+    previous = global_state.get_global_attribute(name)
+    global_state.set_global_attribute(name, True)
+    try:
+        yield
+    finally:
+        global_state.set_global_attribute(name, previous)
 
 
 def convert_to_tensor(x, dtype=None, sparse=None, ragged=None):
@@ -633,14 +647,8 @@ def switch(index, branches, *operands):
     )
 
 
-@contextlib.contextmanager
 def tracing_export():
-    previous = global_state.get_global_attribute(_TRACING_EXPORT)
-    global_state.set_global_attribute(_TRACING_EXPORT, True)
-    try:
-        yield
-    finally:
-        global_state.set_global_attribute(_TRACING_EXPORT, previous)
+    return thread_flag(_TRACING_EXPORT)
 
 
 class custom_function(mx.custom_function):
@@ -1143,4 +1151,12 @@ def device_scope(device_name):
         )
     else:
         mlx_device = device_name
+    if (
+        threading.current_thread() is not threading.main_thread()
+        and multiprocessing.parent_process() is None
+        and in_grain_data_pipeline()
+    ):
+        # mlx has one default device for all threads, so a scope opened by a
+        # worker thread would also move `fit()` to the CPU.
+        return contextlib.nullcontext()
     return mx.stream(mlx_device)

@@ -402,6 +402,7 @@ class ExportTest(testing.TestCase):
             ("in_one_branch", in_one_branch, (1,)),
             ("with_fallback", with_fallback, (1,)),
             ("det", gradient(keras.ops.det), (4, 4)),
+            ("inv", gradient(keras.ops.inv), (4, 4)),
             ("slogdet", gradient(lambda x: keras.ops.slogdet(x)[1]), (4, 4)),
         ):
             with self.subTest(name):

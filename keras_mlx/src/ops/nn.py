@@ -1,4 +1,5 @@
 import builtins
+import functools
 import math
 import operator
 from itertools import accumulate
@@ -7,6 +8,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from keras.src.backend import config
+from keras.src.backend.common import global_state
 from keras.src.backend.common import is_float_dtype
 from keras.src.backend.common import result_type
 from keras.src.backend.common import standardize_data_format
@@ -23,10 +25,14 @@ from keras_mlx.src.ops.core import cast
 from keras_mlx.src.ops.core import convert_to_tensor
 from keras_mlx.src.ops.core import promote_to_float
 from keras_mlx.src.ops.core import scan
+from keras_mlx.src.ops.core import thread_flag
 from keras_mlx.src.ops.core import to_mlx_dtype
 from keras_mlx.src.ops.numpy import _unique_prepare
 from keras_mlx.src.ops.numpy import flip
 from keras_mlx.src.ops.numpy import take_along_axis
+
+# Set per thread while the trainer computes gradients.
+_FAST_KERNEL_GRADS = "mlx_fast_kernel_grads"
 
 
 def compute_conv_padding_args_for_mlx(
@@ -282,7 +288,8 @@ def _non_overlapping_sliding_windows(x, shape, window_shape):
     return x
 
 
-def _sliding_windows(x, window_shape, window_strides):
+def _sliding_windows(x, window_shape, window_strides, dilation_rate=None):
+    dilation_rate = dilation_rate or (1,) * len(window_shape)
     if x.ndim < 3:
         raise ValueError(
             "To extract sliding windows at least 1 spatial dimension "
@@ -300,9 +307,9 @@ def _sliding_windows(x, window_shape, window_strides):
 
     shape = x.shape
     if all(
-        window == stride and size % window == 0
-        for size, window, stride in zip(
-            spatial_dims, window_shape, window_strides
+        window == stride and size % window == 0 and dilation == 1
+        for size, window, stride, dilation in zip(
+            spatial_dims, window_shape, window_strides, dilation_rate
         )
     ):
         return _non_overlapping_sliding_windows(x, shape, window_shape)
@@ -314,9 +321,9 @@ def _sliding_windows(x, window_shape, window_strides):
     # Compute the output shape
     final_shape = [shape[0]]
     final_shape += [
-        (size - window) // stride + 1
-        for size, window, stride in zip(
-            spatial_dims, window_shape, window_strides
+        (size - (window - 1) * dilation - 1) // stride + 1
+        for size, window, stride, dilation in zip(
+            spatial_dims, window_shape, window_strides, dilation_rate
         )
     ]
     final_shape += window_shape
@@ -328,7 +335,10 @@ def _sliding_windows(x, window_shape, window_strides):
         og_stride * stride
         for og_stride, stride in zip(strides[1:-1], window_strides)
     ]
-    final_strides += strides[1:-1]
+    final_strides += [
+        og_stride * dilation
+        for og_stride, dilation in zip(strides[1:-1], dilation_rate)
+    ]
     final_strides += strides[-1:]  # should always be [1]
 
     return mx.as_strided(x, final_shape, final_strides)
@@ -446,6 +456,90 @@ def grouped_conv3d(inputs, kernel, groups, **conv_args):
     return mx.concatenate(outputs, axis=-1)
 
 
+def _on_metal():
+    return mx.metal.is_available() and mx.default_device().type == mx.gpu
+
+
+def fast_kernel_grads():
+    """Let convolutions replace the kernel gradients that are slow in mlx."""
+    return thread_flag(_FAST_KERNEL_GRADS)
+
+
+def _uses_dilated_conv(
+    inputs, kernel, padding, dilation_rate, groups, transpose
+):
+    return (
+        global_state.get_global_attribute(_FAST_KERNEL_GRADS)
+        and _on_metal()
+        and max(dilation_rate) > 1
+        and groups == 1
+        and not transpose
+        and inputs.size > 0
+        and kernel.size > 0
+        # The patches of a larger kernel take more memory for little speed.
+        and math.prod(kernel.shape[1:-1]) <= 32
+        # mlx pads an input that is shorter than the kernel.
+        and (
+            padding != 0
+            or all(
+                size > (window - 1) * dilation
+                for size, window, dilation in zip(
+                    inputs.shape[1:-1], kernel.shape[1:-1], dilation_rate
+                )
+            )
+        )
+    )
+
+
+def _dilated_conv(inputs, kernel, strides, padding, dilation_rate):
+    """Dilated convolution with a faster kernel gradient than the mlx one."""
+
+    def conv(inputs, kernel):
+        return mx.conv_general(
+            inputs, kernel, strides, padding, kernel_dilation=dilation_rate
+        )
+
+    kernel_shape = kernel.shape
+    pad_width = [(0, 0), *zip(*padding), (0, 0)] if padding else 0
+
+    @mx.custom_function
+    def kernel_grad(inputs, cotangent):
+        patches = _sliding_windows(
+            mx.pad(inputs, pad_width),
+            tuple(kernel_shape[1:-1]),
+            strides,
+            dilation_rate,
+        )
+        cotangent = cotangent.reshape(-1, kernel_shape[0])
+        patches = patches.reshape(cotangent.shape[0], -1)
+        return (cotangent.T @ patches).reshape(kernel_shape)
+
+    def mlx_kernel_grad(inputs, cotangent):
+        conv_kernel = functools.partial(conv, inputs)
+        zeros = mx.zeros(kernel_shape, kernel.dtype)
+        return mx.vjp(conv_kernel, [zeros], [cotangent])[1][0]
+
+    # Transforms of the gradient use the mlx one, mx.as_strided has no vmap.
+    @kernel_grad.vjp
+    def kernel_grad_vjp(primals, cotangent, _):
+        return tuple(mx.vjp(mlx_kernel_grad, list(primals), [cotangent])[1])
+
+    @kernel_grad.vmap
+    def kernel_grad_vmap(args, axes):
+        return mx.vmap(mlx_kernel_grad, in_axes=tuple(axes))(*args), 0
+
+    conv_fn = mx.custom_function(conv)
+
+    @conv_fn.vjp
+    def conv_vjp(primals, cotangent, _):
+        inputs, kernel = primals
+        conv_inputs = functools.partial(conv, kernel=kernel)
+        _, (inputs_grad,) = mx.vjp(conv_inputs, [inputs], [cotangent])
+        return inputs_grad, kernel_grad(inputs, cotangent).astype(kernel.dtype)
+
+    return conv_fn(inputs, kernel)
+
+
 def _conv_general(
     inputs, kernel, strides, padding, dilation_rate, groups, transpose=False
 ):
@@ -473,6 +567,11 @@ def _conv_general(
     # mlx only supports groups in 1D and 2D convolutions.
     if inputs.ndim == 5 and groups > 1:
         return grouped_conv3d(inputs, kernel, groups, **conv_args)
+    # Remove once mlx uses its fast kernel gradient for dilated convolutions.
+    if _uses_dilated_conv(
+        inputs, kernel, padding, dilation_rate, groups, transpose
+    ):
+        return _dilated_conv(inputs, kernel, strides, padding, dilation_rate)
     return mx.conv_general(inputs, kernel, groups=groups, **conv_args)
 
 

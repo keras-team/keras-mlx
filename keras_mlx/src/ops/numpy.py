@@ -1789,57 +1789,6 @@ def searchsorted(sorted_sequence, values, side="left"):
         return searchsorted_binary(sorted_sequence, values, side=side)
 
 
-def diagflat(x, k=0):
-    x = convert_to_tensor(x)
-    return diag(mx.reshape(x, [-1]), k)
-
-
-def rot90(array, k=1, axes=(0, 1)):
-    array = convert_to_tensor(array)
-
-    if array.ndim < 2:
-        raise ValueError(
-            f"Input array must have at least 2 dimensions. "
-            f"Received: array.ndim={array.ndim}"
-        )
-    if len(axes) != 2 or axes[0] == axes[1]:
-        raise ValueError(
-            f"Invalid axes: {axes}. Axes must be a tuple of "
-            "two different dimensions."
-        )
-
-    array_axes = list(range(array.ndim))
-    # Swap axes
-    array_axes[axes[0]], array_axes[axes[1]] = (
-        array_axes[axes[1]],
-        array_axes[axes[0]],
-    )
-
-    if k < 0:
-        axes = (axes[1], axes[0])
-        k *= -1
-
-    k = k % 4
-
-    if k > 0:
-        slices = [builtins.slice(None) for _ in range(array.ndim)]
-        if k == 2:
-            # 180 deg rotation => reverse elements along both axes
-            slices[axes[0]] = builtins.slice(None, None, -1)
-            slices[axes[1]] = builtins.slice(None, None, -1)
-        else:
-            # 90 or 270 deg rotation => transpose and reverse along one axis
-            array = mx.transpose(array, axes=array_axes)
-            if k == 1:
-                slices[axes[0]] = builtins.slice(None, None, -1)
-            else:
-                slices[axes[1]] = builtins.slice(None, None, -1)
-
-        array = array[tuple(slices)]
-
-    return array
-
-
 def signbit(x):
     x = convert_to_tensor(x)
 
@@ -1883,16 +1832,6 @@ def blackman(x):
     return _window(mx.blackman, x)
 
 
-def angle(x):
-    x = convert_to_tensor(x)
-    re = real(x)
-    im = imag(x)
-    dtype = result_type(x.dtype, float)
-    re = cast(re, dtype)
-    im = cast(im, dtype)
-    return mx.arctan2(im, re)
-
-
 def _np_axis(axis):
     if isinstance(axis, list):
         return tuple(axis)
@@ -1913,34 +1852,6 @@ def allclose(x1, x2, rtol=1e-5, atol=1e-8, equal_nan=False):
     x1 = convert_to_tensor(x1)
     x2 = convert_to_tensor(x2)
     return mx.allclose(x1, x2, rtol=rtol, atol=atol, equal_nan=equal_nan)
-
-
-def array_split(x, indices_or_sections, axis=0):
-    x = convert_to_tensor(x)
-    if axis < 0:
-        axis += x.ndim
-    if isinstance(indices_or_sections, int):
-        # Read the size first so a bad axis raises like numpy.
-        size = x.shape[axis]
-        n = indices_or_sections
-        if n == 1:
-            return [x]
-        each, rem = divmod(size, n)
-        split_points = []
-        pos = 0
-        for i in range(n - 1):
-            pos += each + (1 if i < rem else 0)
-            split_points.append(pos)
-        return mx.split(x, split_points, axis=axis)
-    return split(x, indices_or_sections, axis=axis)
-
-
-def cbrt(x):
-    x = convert_to_tensor(x)
-    x = x.astype(to_mlx_dtype(dtypes.promote_to_float_dtype(x.dtype)))
-    # mx.power with a fractional exponent is nan for negative bases, so
-    # compute on the magnitude and restore the sign.
-    return mx.sign(x) * mx.power(mx.abs(x), 1 / 3)
 
 
 def _covariance(x):
@@ -1969,45 +1880,11 @@ def corrcoef(x):
     return correlation.astype(to_mlx_dtype(dtype))
 
 
-def deg2rad(x):
-    x = convert_to_tensor(x)
-    dtype = dtypes.promote_to_float_dtype(x.dtype)
-    mlx_dtype = to_mlx_dtype(dtype)
-    x = x.astype(mlx_dtype)
-    return (x * (math.pi / 180.0)).astype(mlx_dtype)
-
-
-def dsplit(x, indices_or_sections):
-    return split(x, indices_or_sections, axis=2)
-
-
 def dstack(xs):
     xs = [convert_to_tensor(x) for x in xs]
     dtype = to_mlx_dtype(result_type(*[standardize_dtype(x.dtype) for x in xs]))
     xs = [mx.atleast_3d(x).astype(dtype) for x in xs]
     return mx.concatenate(xs, axis=2)
-
-
-def empty_like(x, dtype=None):
-    x = convert_to_tensor(x)
-    dtype = to_mlx_dtype(dtype or x.dtype)
-    return mx.zeros(x.shape, dtype=dtype)
-
-
-def fabs(x):
-    x = convert_to_tensor(x)
-    dtype = standardize_dtype(x.dtype)
-    if "int" in dtype or dtype == "bool":
-        x = x.astype(to_mlx_dtype(config.floatx()))
-    return mx.abs(x)
-
-
-def fliplr(x):
-    return flip(x, axis=1)
-
-
-def flipud(x):
-    return flip(x, axis=0)
 
 
 def fmax(x1, x2):
@@ -2135,12 +2012,6 @@ def heaviside(x1, x2):
     return mx.where(mx.isnan(x1), x1, output)
 
 
-def hsplit(x, indices_or_sections):
-    x = convert_to_tensor(x)
-    axis = 0 if x.ndim == 1 else 1
-    return split(x, indices_or_sections, axis=axis)
-
-
 def hypot(x1, x2):
     x1, x2 = _promote(x1, x2)
     dtype = dtypes.promote_to_float_dtype(result_type(x1.dtype, x2.dtype))
@@ -2208,18 +2079,6 @@ def i0(x):
     return result.astype(to_mlx_dtype(dtype))
 
 
-def isin(x1, x2, assume_unique=False, invert=False):
-    # assume_unique is only a performance hint, the result is the same.
-    x1 = convert_to_tensor(x1)
-    x2 = convert_to_tensor(x2)
-    dtype = to_mlx_dtype(result_type(x1.dtype, x2.dtype))
-    matches = mx.any(
-        mx.expand_dims(x1.astype(dtype), -1) == x2.reshape(-1).astype(dtype),
-        axis=-1,
-    )
-    return mx.logical_not(matches) if invert else matches
-
-
 def isneginf(x):
     x = convert_to_tensor(x)
     return mx.isneginf(x)
@@ -2228,13 +2087,6 @@ def isneginf(x):
 def isposinf(x):
     x = convert_to_tensor(x)
     return mx.isposinf(x)
-
-
-def isreal(x):
-    x = convert_to_tensor(x)
-    if x.dtype == mx.complex64:
-        return mx.imag(x) == 0
-    return mx.ones(x.shape, dtype=mx.bool_)
 
 
 def kaiser(x, beta):
@@ -2298,15 +2150,6 @@ def logaddexp2(x1, x2):
     return mx.logaddexp(x1 * ln2, x2 * ln2) / ln2
 
 
-def _nan_mask_fill(x, axis, keepdims, fill):
-    # Replace nans with a fill value that is neutral for the following
-    # reduction and report which slices were all nan.
-    nan_mask = mx.isnan(x)
-    filled = mx.where(nan_mask, fill, x)
-    all_nan = mx.all(nan_mask, axis=axis, keepdims=keepdims)
-    return filled, all_nan
-
-
 def _nanvar_compute(x, axis, keepdims):
     # Masked two pass variance in the float32 compute dtype.
     compute_dtype = result_type(x.dtype, "float32")
@@ -2326,51 +2169,6 @@ def _nanvar_compute(x, axis, keepdims):
     return result
 
 
-def nanargmax(x, axis=None, keepdims=False):
-    x = convert_to_tensor(x)
-    if "float" not in standardize_dtype(x.dtype):
-        return argmax(x, axis=axis, keepdims=keepdims)
-    filled, all_nan = _nan_mask_fill(x, _np_axis(axis), keepdims, -mx.inf)
-    result = argmax(filled, axis=axis, keepdims=keepdims)
-    # Match jax, which returns -1 for an all-nan slice.
-    return mx.where(all_nan, -1, result)
-
-
-def nanargmin(x, axis=None, keepdims=False):
-    x = convert_to_tensor(x)
-    if "float" not in standardize_dtype(x.dtype):
-        return argmin(x, axis=axis, keepdims=keepdims)
-    filled, all_nan = _nan_mask_fill(x, _np_axis(axis), keepdims, mx.inf)
-    result = argmin(filled, axis=axis, keepdims=keepdims)
-    # Match jax, which returns -1 for an all-nan slice.
-    return mx.where(all_nan, -1, result)
-
-
-def nancumprod(x, axis=None, dtype=None):
-    x = convert_to_tensor(x)
-    if "float" in standardize_dtype(x.dtype):
-        x = mx.where(mx.isnan(x), 1, x)
-    return cumprod(x, axis=axis, dtype=dtype)
-
-
-def nancumsum(x, axis=None, dtype=None):
-    x = convert_to_tensor(x)
-    if "float" in standardize_dtype(x.dtype):
-        x = mx.where(mx.isnan(x), 0, x)
-    return cumsum(x, axis=axis, dtype=dtype)
-
-
-def nanmax(x, axis=None, keepdims=False):
-    x = convert_to_tensor(x)
-    if "float" not in standardize_dtype(x.dtype):
-        # Integer types cannot hold nan, reduce directly.
-        return max(x, axis=axis, keepdims=keepdims)
-    axis = _np_axis(axis)
-    filled, all_nan = _nan_mask_fill(x, axis, keepdims, -mx.inf)
-    result = max(filled, axis=axis, keepdims=keepdims)
-    return mx.where(all_nan, mx.nan, result).astype(x.dtype)
-
-
 def nanmean(x, axis=None, keepdims=False):
     x = convert_to_tensor(x)
     dtype = result_type(standardize_dtype(x.dtype), float)
@@ -2388,36 +2186,9 @@ def nanmean(x, axis=None, keepdims=False):
     return totals / counts
 
 
-def nanmedian(x, axis=None, keepdims=False):
-    return nanquantile(x, 0.5, axis=axis, keepdims=keepdims)
-
-
-def nanmin(x, axis=None, keepdims=False):
-    x = convert_to_tensor(x)
-    if "float" not in standardize_dtype(x.dtype):
-        # Integer types cannot hold nan, reduce directly.
-        return min(x, axis=axis, keepdims=keepdims)
-    axis = _np_axis(axis)
-    filled, all_nan = _nan_mask_fill(x, axis, keepdims, mx.inf)
-    result = min(filled, axis=axis, keepdims=keepdims)
-    return mx.where(all_nan, mx.nan, result).astype(x.dtype)
-
-
 def nanpercentile(x, q, axis=None, method="linear", keepdims=False):
     q = convert_to_tensor(q, dtype="float32")
     return nanquantile(x, q / 100, axis=axis, method=method, keepdims=keepdims)
-
-
-def nanprod(x, axis=None, keepdims=False):
-    x = convert_to_tensor(x)
-    dtype = _widen_reduce_int_dtype(result_type(x.dtype))
-    if "float" in standardize_dtype(x.dtype):
-        x = mx.where(mx.isnan(x), 1, x)
-    return mx.prod(
-        x.astype(to_mlx_dtype(dtype)),
-        axis=_np_axis(axis),
-        keepdims=keepdims,
-    )
 
 
 def nanquantile(x, q, axis=None, method="linear", keepdims=False):
@@ -2484,22 +2255,6 @@ def nextafter(x1, x2):
 def percentile(x, q, axis=None, method="linear", keepdims=False):
     q = convert_to_tensor(q, dtype="float32")
     return quantile(x, q / 100, axis=axis, method=method, keepdims=keepdims)
-
-
-def ptp(x, axis=None, keepdims=False):
-    x = convert_to_tensor(x)
-    axis = _np_axis(axis)
-    return mx.max(x, axis=axis, keepdims=keepdims) - mx.min(
-        x, axis=axis, keepdims=keepdims
-    )
-
-
-def rad2deg(x):
-    x = convert_to_tensor(x)
-    dtype = dtypes.promote_to_float_dtype(x.dtype)
-    mlx_dtype = to_mlx_dtype(dtype)
-    x = x.astype(mlx_dtype)
-    return (x * (180.0 / math.pi)).astype(mlx_dtype)
 
 
 def sinc(x):
@@ -2660,10 +2415,6 @@ def view(x, dtype=None):
     if dtype is None:
         return x
     return x.view(to_mlx_dtype(standardize_dtype(dtype)))
-
-
-def vsplit(x, indices_or_sections):
-    return split(x, indices_or_sections, axis=0)
 
 
 def cov(x):
