@@ -1,11 +1,24 @@
+import ml_dtypes
 import mlx.core as mx
-import numpy as np
 
 from keras.src import tree
 from keras.src.backend.common import standardize_dtype
 from keras_mlx.src.ops.core import convert_to_tensor
 from keras_mlx.src.ops.core import lapack_float
 from keras_mlx.src.ops.core import promote_to_float
+
+
+def _restore_half(x, target):
+    # Real outputs of a complex input keep their dtype.
+    return x.astype(target) if target in (mx.bfloat16, mx.float16) else x
+
+
+def _rank_rtol(dtype, shape):
+    """Return the relative cutoff below which singular values are noise."""
+    eps = float(ml_dtypes.finfo(dtype).eps)
+    rtol = eps * max(shape[-2:])
+    # The numpy rule reaches 1 at 128 rows in bfloat16 and drops everything.
+    return min(rtol, eps**0.5) if dtype in ("bfloat16", "float16") else rtol
 
 
 def _det_2x2(a):
@@ -62,7 +75,8 @@ def det(a):
 
 def eig(a):
     # Ints and bools are not accepted by the mlx kernels, so promote like jax.
-    a = promote_to_float(a)
+    # The results are complex64, so there is nothing to cast back.
+    a, _ = lapack_float(promote_to_float(a))
     with mx.stream(mx.cpu):
         # This op is not yet supported on the GPU.
         return mx.linalg.eig(a)
@@ -70,44 +84,45 @@ def eig(a):
 
 def eigh(a):
     # Ints and bools are not accepted by the mlx kernels, so promote like jax.
-    a = promote_to_float(a)
+    a, target = lapack_float(promote_to_float(a))
     with mx.stream(mx.cpu):
-        return mx.linalg.eigh(a)
+        w, v = mx.linalg.eigh(a)
+    return _restore_half(w, target), _restore_half(v, target)
 
 
 def lu_factor(a):
     # Ints and bools are not accepted by the mlx kernels, so promote like jax.
-    a = promote_to_float(a)
+    a, target = lapack_float(promote_to_float(a))
     with mx.stream(mx.cpu):
         # This op is not yet supported on the GPU.
         lu, pivots = mx.linalg.lu_factor(a)
-    return lu, pivots.astype(mx.int32)
+    return lu.astype(target), pivots.astype(mx.int32)
 
 
 def solve(a, b):
     # Promote both operands together, as jax does for mixed inputs.
     a, b = promote_to_float(a, b)
+    (a, target), (b, _) = lapack_float(a), lapack_float(b)
     vector_rhs = b.ndim == a.ndim - 1
     if vector_rhs:
         b = mx.expand_dims(b, axis=-1)
     with mx.stream(mx.cpu):
         # This op is not yet supported on the GPU.
-        x = mx.linalg.solve(a, b)
+        x = mx.linalg.solve(a, b).astype(target)
     return mx.squeeze(x, axis=-1) if vector_rhs else x
 
 
 def solve_triangular(a, b, lower=False):
     # Promote both operands together, as jax does for mixed inputs.
     a, b = promote_to_float(a, b)
-    upper = not lower
+    (a, target), (b, _) = lapack_float(a), lapack_float(b)
+    vector_rhs = b.ndim == a.ndim - 1
+    if vector_rhs:
+        b = mx.expand_dims(b, axis=-1)
     with mx.stream(mx.cpu):
         # This op is not yet supported on the GPU.
-        if b.ndim == a.ndim - 1:
-            b = mx.expand_dims(b, axis=-1)
-            return mx.squeeze(
-                mx.linalg.solve_triangular(a, b, upper=upper), axis=-1
-            )
-        return mx.linalg.solve_triangular(a, b, upper=upper)
+        x = mx.linalg.solve_triangular(a, b, upper=not lower).astype(target)
+    return mx.squeeze(x, axis=-1) if vector_rhs else x
 
 
 def qr(x, mode="reduced"):
@@ -119,10 +134,11 @@ def qr(x, mode="reduced"):
         )
     x = convert_to_tensor(x)
     # Ints and bools are not accepted by the mlx kernels, so promote like jax.
-    x = promote_to_float(x)
+    x, target = lapack_float(promote_to_float(x))
     with mx.stream(mx.cpu):
         if mode == "reduced":
-            return mx.linalg.qr(x)
+            q, r = mx.linalg.qr(x)
+            return q.astype(target), r.astype(target)
         # mlx only computes the reduced form, so build the full basis by
         # factoring x with an identity appended. The extra columns fill out
         # the orthonormal complement, and R is then Q transpose times x.
@@ -132,26 +148,26 @@ def qr(x, mode="reduced"):
         )
         q, _ = mx.linalg.qr(mx.concatenate([x, eye], axis=-1))
         r = mx.matmul(mx.swapaxes(q, -1, -2), x)
-        return q, r
+        return q.astype(target), r.astype(target)
 
 
 def svd(x, full_matrices=True, compute_uv=True):
     # Ints and bools are not accepted by the mlx kernels, so promote like jax.
-    x = promote_to_float(x)
+    x, target = lapack_float(promote_to_float(x))
     with mx.stream(mx.cpu):
         if not compute_uv:
-            return mx.linalg.svd(x, compute_uv=False)
+            return _restore_half(mx.linalg.svd(x, compute_uv=False), target)
+        # mlx returns full matrices by default
         u, s, vt = mx.linalg.svd(x)
         if not full_matrices:
             n = min(x.shape[-2:])
-            return u[..., :n], s, vt[..., :n, :]
-        # mlx returns full matrices by default
-        return u, s, vt
+            u, vt = u[..., :n], vt[..., :n, :]
+        return tuple(_restore_half(t, target) for t in (u, s, vt))
 
 
 def cholesky(a, upper=False):
     # Ints and bools are not accepted by the mlx kernels, so promote like jax.
-    a = promote_to_float(a)
+    a, target = lapack_float(promote_to_float(a))
     with mx.stream(mx.cpu):
         out = mx.linalg.cholesky(a, upper=upper)
     # Raise for a non positive definite input like numpy and jax. mlx returns a
@@ -167,7 +183,7 @@ def cholesky(a, upper=False):
             "Cholesky decomposition failed. The input might not be a valid "
             "positive definite matrix."
         )
-    return out
+    return out.astype(target)
 
 
 def norm(x, ord=None, axis=None, keepdims=False):
@@ -215,12 +231,15 @@ def _inv_vmap(inputs, axes):
 
 def inv(a):
     # Ints and bools are not accepted by the mlx kernels, so promote like jax.
-    return _inv(promote_to_float(a))
+    a, target = lapack_float(promote_to_float(a))
+    return _inv(a).astype(target)
 
 
 def lstsq(a, b, rcond=None):
     a = convert_to_tensor(a)
     b = convert_to_tensor(b)
+    if a.ndim != 2:
+        raise ValueError(f"a must be 2D. Received: a.shape={a.shape}")
     if a.shape[0] != b.shape[0]:
         raise ValueError(
             "Incompatible shapes: a and b must have the same number of rows."
@@ -233,14 +252,14 @@ def lstsq(a, b, rcond=None):
     elif b.ndim > 2:
         raise ValueError("b must be 1D or 2D.")
 
-    m, n = a.shape
+    std = standardize_dtype(a.dtype)
+    (a, target), (b, _) = lapack_float(a), lapack_float(b)
     dtype = a.dtype
 
-    eps = np.finfo(standardize_dtype(dtype)).eps
     if rcond is None:
-        rcond = eps * max(m, n)
+        rcond = _rank_rtol(std, a.shape)
     else:
-        rcond = mx.where(rcond < 0, eps, rcond)
+        rcond = mx.where(rcond < 0, float(ml_dtypes.finfo(std).eps), rcond)
     u, s, vt = svd(a, full_matrices=False)
 
     # A zero matrix has s[0] == 0, which would keep every zero singular value.
@@ -254,7 +273,7 @@ def lstsq(a, b, rcond=None):
     if b_orig_ndim == 1:
         x = mx.squeeze(x, axis=-1)
 
-    return x
+    return x.astype(target)
 
 
 def _int_matmul(x, y):
@@ -271,8 +290,10 @@ def matrix_power(a, n):
         eye = mx.eye(a.shape[-1], dtype=a.dtype)
         return mx.broadcast_to(eye, a.shape)
     # 2. A negative power is the inverse raised to the absolute power.
+    target = a.dtype
     if n < 0:
-        a = inv(a)
+        a, target = lapack_float(promote_to_float(a))
+        a = _inv(a)
         n = -n
     # 3. Compute by binary exponentiation, matching numpy's repeated squaring.
     matmul = mx.matmul if mx.issubdtype(a.dtype, mx.inexact) else _int_matmul
@@ -283,7 +304,7 @@ def matrix_power(a, n):
         n //= 2
         if n > 0:
             a = matmul(a, a)
-    return result
+    return result.astype(target)
 
 
 def pinv(x, rcond=None):
@@ -318,21 +339,21 @@ def matrix_rank(x, tol=None):
     if tol is None:
         # eps of the INPUT dtype, not the compute one. A float32 eps would put
         # the cutoff for a widened half input far below the data's noise.
-        eps = np.finfo(std).eps
-        tol = mx.max(s, axis=-1, keepdims=True) * max(x.shape[-2:]) * eps
+        tol = mx.max(s, axis=-1, keepdims=True) * _rank_rtol(std, x.shape)
     return mx.sum(s > tol, axis=-1).astype(mx.int32)
 
 
 def cholesky_inverse(a, upper=False):
     a = convert_to_tensor(a)
     # Ints and bools are not accepted by the mlx kernels, so promote like jax.
-    a = promote_to_float(a)
-    identity = mx.eye(a.shape[-1], dtype=a.dtype)
+    a, target = lapack_float(promote_to_float(a))
+    # Broadcast, so a batch of matrices doesn't take it as a batch of vectors.
+    identity = mx.broadcast_to(mx.eye(a.shape[-1], dtype=a.dtype), a.shape)
     inv_chol = solve_triangular(a, identity, lower=not upper)
     inv_chol_t = mx.swapaxes(inv_chol, -1, -2)
     if upper:
-        return mx.matmul(inv_chol, inv_chol_t)
-    return mx.matmul(inv_chol_t, inv_chol)
+        return mx.matmul(inv_chol, inv_chol_t).astype(target)
+    return mx.matmul(inv_chol_t, inv_chol).astype(target)
 
 
 def jvp(fun, primals, tangents, has_aux=False):
