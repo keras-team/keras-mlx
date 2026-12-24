@@ -1,16 +1,53 @@
 """Hooks that KerasHub looks up on the MLX backend."""
 
+import itertools
+
 import mlx.core as mx
 
 from keras.src import tree
 from keras.src.backend.common.stateless_scope import StatelessScope
+from keras_mlx.src import distribution_lib
 from keras_mlx.src.ops import core
 from keras_mlx.src.random import in_compiled_step
+from keras_mlx.src.variable import map_tiles
 
 
 def _new_array(x):
     # `+x` shares the buffer of `x` and keeps its gradient.
     return +x if isinstance(x, mx.array) else x
+
+
+def _agree_on_integers(model, body):
+    """Return `body` with its integer outputs, the tokens, from process 0.
+
+    Machines can round differently, and the processes must stop together.
+    """
+
+    def agreeing_body(*loop_vars):
+        outputs = body(*loop_vars)
+        # Checked here, as the first iteration can build the model.
+        if all(v._shard is None for v in model.variables):
+            return outputs
+        outputs = tree.flatten(outputs)
+        indices = [
+            i
+            for i, x in enumerate(outputs)
+            if isinstance(x, mx.array)
+            and not mx.issubdtype(x.dtype, mx.inexact)
+        ]
+        # One collective for all of them.
+        flat = [outputs[i].reshape(-1).astype(mx.int32) for i in indices]
+        if flat:
+            sizes = list(itertools.accumulate(x.size for x in flat))
+            flat = distribution_lib.broadcast(
+                mx.concatenate(flat), mx.distributed.init()
+            )
+            for i, part in zip(indices, mx.split(flat, sizes[:-1])):
+                x = outputs[i]
+                outputs[i] = part.reshape(x.shape).astype(x.dtype)
+        return tuple(tree.pack_sequence_as(loop_vars, outputs))
+
+    return agreeing_body
 
 
 def _compile_body(model, body):
@@ -21,7 +58,10 @@ def _compile_body(model, body):
     variable_ids = {id(v) for v in variables}
 
     def step(values, loop_vars):
-        with StatelessScope(zip(variables, values)) as scope:
+        with (
+            map_tiles(variables, values) as mapped,
+            StatelessScope(zip(variables, mapped)) as scope,
+        ):
             outputs = body(*loop_vars)
         if not scope.state_mapping.keys() <= variable_ids:
             raise ValueError(
@@ -38,7 +78,7 @@ def _compile_body(model, body):
         assigned = [
             (i, new_value)
             for i, new_value in enumerate(new_values)
-            if new_value is not values[i]
+            if new_value is not mapped[i]
         ]
         return assigned, outputs
 
@@ -47,7 +87,7 @@ def _compile_body(model, body):
     def compiled_body(*loop_vars):
         # `mx.compile` rejects an input that the body also reads from its
         # closure, like a mask passed as a loop variable, so pass new arrays.
-        inputs = ([v.value for v in variables], loop_vars)
+        inputs = ([v._step_value for v in variables], loop_vars)
         assigned, outputs = compiled(*tree.map_structure(_new_array, inputs))
         for i, value in assigned:
             variables[i].assign(value)
@@ -108,9 +148,14 @@ def make_generate_function(model, generate_step, static_argnames=()):
                 "`generate()`. Pass `run_eagerly=True` to `compile()` on "
                 "the model whose compiled function calls it."
             )
-        eager = model.run_eagerly or not model.jit_compile
-        # `None` clears the wrapper of a model that calls this one.
-        with core.wrap_while_loop_body(None if eager else wrap_body):
+
+        def wrapper(body):
+            body = _agree_on_integers(model, body)
+            if model.run_eagerly or not model.jit_compile:
+                return body
+            return wrap_body(body)
+
+        with core.wrap_while_loop_body(wrapper):
             return generate_step(*args, **kwargs)
 
     return generate_function

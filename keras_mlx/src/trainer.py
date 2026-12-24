@@ -28,6 +28,7 @@ from keras_mlx.src.ops.core import convert_to_tensor
 from keras_mlx.src.ops.nn import fast_kernel_grads
 from keras_mlx.src.random import in_compiled_step
 from keras_mlx.src.random import tracing_compiled_step
+from keras_mlx.src.variable import map_tiles
 
 
 def _replica_group():
@@ -133,12 +134,12 @@ class Trainer(BaseTrainer):
         metrics_variables = self._mlx_state.metrics_variables
         if trainable_variables:
             for ref_v, v in zip(self.trainable_variables, trainable_variables):
-                ref_v.assign(v)
+                ref_v._set_step_value(v)
         if non_trainable_variables:
             for ref_v, v in zip(
                 self.non_trainable_variables, non_trainable_variables
             ):
-                ref_v.assign(v)
+                ref_v._set_step_value(v)
         if optimizer_variables:
             for ref_v, v in zip(self.optimizer.variables, optimizer_variables):
                 ref_v.assign(v)
@@ -157,9 +158,9 @@ class Trainer(BaseTrainer):
     ):
         state = []
         if trainable_variables:
-            state.append([v.value for v in self.trainable_variables])
+            state.append([v._step_value for v in self.trainable_variables])
         if non_trainable_variables:
-            state.append([v.value for v in self.non_trainable_variables])
+            state.append([v._step_value for v in self.non_trainable_variables])
         if optimizer_variables:
             state.append([v.value for v in self.optimizer.variables])
         if metrics_variables:
@@ -483,6 +484,8 @@ class Trainer(BaseTrainer):
             self._broadcast_optimizer = weakref.ref(self.optimizer)
             self._broadcast_optimizer_count = count
             variables += self.optimizer.variables
+        # Each process has its own tile of a sharded variable.
+        variables = [v for v in variables if v._shard is None]
         for v in variables:
             v.assign(distribution_lib.broadcast(v.value, group))
         # Run the collectives now, while every process is here.
@@ -600,7 +603,46 @@ class Trainer(BaseTrainer):
             return step
         return self._mx_compile(step)
 
+    def _tile_group(self):
+        """Return the process group if a variable is sharded, else `None`."""
+        # A sharded model needs every process outside of its scope too.
+        if any(v._shard is not None for v in self.variables):
+            return mx.distributed.init()
+        return None
+
+    def _step_on_tiles(self, step):
+        def step_on_tiles(state, data):
+            variables = self.trainable_variables + self.non_trainable_variables
+            if all(v._shard is None for v in variables):
+                return step(state, data)
+            trainable, non_trainable, *metrics = state
+            count = len(trainable)
+            values = [*trainable, *non_trainable]
+            with map_tiles(variables, values) as mapped:
+                outputs, new_state = step(
+                    (mapped[:count], mapped[count:], *metrics), data
+                )
+            trainable, non_trainable, *metrics = new_state
+            new_values = [*trainable, *non_trainable]
+            for i, v in enumerate(variables):
+                if new_values[i] is mapped[i]:
+                    new_values[i] = values[i]
+                elif v._shard is not None:
+                    new_values[i] = v._shard.local(new_values[i])
+            new_state = (new_values[:count], new_values[count:], *metrics)
+            return outputs, new_state
+
+        return step_on_tiles
+
     def make_train_function(self, force=False):
+        for v in self.trainable_variables + self.non_trainable_variables:
+            if v._shard is not None:
+                raise NotImplementedError(
+                    "The MLX backend cannot train a model with sharded "
+                    "variables yet, only run `evaluate()`, `predict()` and "
+                    f"`generate()`. Received: path={v.path}, "
+                    f"layout={v._layout}"
+                )
         self._broadcast_weights(optimizer=True)
         if self.train_function is not None and not force:
             return
@@ -613,7 +655,7 @@ class Trainer(BaseTrainer):
         self._broadcast_weights()
         if self.test_function is not None and not force:
             return
-        test_step = self._compile_step(self.test_step)
+        test_step = self._compile_step(self._step_on_tiles(self.test_step))
 
         step_function = self._make_function(test_step)
         self.test_function = step_function
@@ -622,7 +664,9 @@ class Trainer(BaseTrainer):
         self._broadcast_weights()
         if self.predict_function is not None and not force:
             return
-        predict_step = self._compile_step(self.predict_step)
+        predict_step = self._compile_step(
+            self._step_on_tiles(self.predict_step)
+        )
 
         step_function = self._make_function(
             predict_step, concatenate_outputs=True
@@ -865,7 +909,7 @@ class Trainer(BaseTrainer):
         self._symbolic_build(iterator=epoch_iterator)
         epoch_iterator.reset()
         # Set after the build, so building runs no collective.
-        epoch_iterator.group = _replica_group()
+        epoch_iterator.group = self._tile_group() or _replica_group()
 
         # Container that configures and calls callbacks.
         if not isinstance(callbacks, callbacks_module.CallbackList):
@@ -986,6 +1030,9 @@ class Trainer(BaseTrainer):
                 )
             return outputs
 
+        # Set after the build, so building runs no collective.
+        epoch_iterator.group = self._tile_group()
+
         self.make_predict_function()
         self.stop_predicting = False
         callbacks.on_predict_begin()
@@ -1027,7 +1074,10 @@ class Trainer(BaseTrainer):
                         end_step, {"outputs": batch_outputs}
                     )
                     if self.stop_predicting:
+                        epoch_iterator.stop()
                         break
+            if epoch_iterator.stopped:
+                self.stop_predicting = True
         finally:
             # Reattach the purged variables even if a step or callback raises.
             self.state_sync()
@@ -1221,11 +1271,13 @@ class MLXEpochIterator(EpochIterator):
         self.stopped = count < 0
         if 0 <= count < len(data):
             # Processes that read the same data shard have the same batches.
-            num_shards = distribution().num_data_shards
+            dist = distribution()
+            num_shards = 1 if dist is None else dist.num_data_shards
             warnings.warn(
                 "This process has more batches than another process and "
-                "leaves the extra ones out of training and metrics. Make the "
-                "number of batches a multiple of the number of data shards. "
+                "leaves the extra ones out. Make the number of batches a "
+                "multiple of the number of data shards, and give processes "
+                "that share a data shard the same data. "
                 f"Received: num_data_shards={num_shards}",
                 stacklevel=2,
             )
