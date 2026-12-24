@@ -7,11 +7,7 @@ batches.
 
 import gc
 import os
-import socket
-import subprocess
 import sys
-import tempfile
-import time
 import warnings
 import weakref
 from unittest import mock
@@ -19,6 +15,7 @@ from unittest import mock
 import mlx.core as mx
 import numpy as np
 from absl.testing import parameterized
+from distributed_workers import run_workers
 
 import keras
 from keras.src import testing
@@ -535,16 +532,6 @@ def _worker(out_dir, kind, *args):
     )
 
 
-def _free_ports(n):
-    sockets = [socket.socket() for _ in range(n)]
-    for s in sockets:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in sockets]
-    for s in sockets:
-        s.close()
-    return ports
-
-
 class DataParallelTest(testing.TestCase):
     def tearDown(self):
         keras.distribution.set_distribution(None)
@@ -689,8 +676,8 @@ class DataParallelTest(testing.TestCase):
         )
         layout = keras.distribution.TensorLayout(["batch", None], mesh)
         message = (
-            r"Every axis of the layout must be `None` or a device mesh axis "
-            r"of size 1. Received: path=kernel, shape=\(2, 3\), layout="
+            r"axis that holds every process and is not the batch axis, .*"
+            r"Received: path=kernel, shape=\(2, 3\), layout="
         )
         with self.assertRaisesRegex(NotImplementedError, message):
             keras.Variable(np.ones((2, 3)), layout=layout, name="kernel")
@@ -779,61 +766,7 @@ class DataParallelTest(testing.TestCase):
                 next(iter(iterator))
 
     def _run_workers(self, *args, num_processes=NUM_PROCESSES):
-        addresses = ",".join(
-            f"127.0.0.1:{port}" for port in _free_ports(num_processes)
-        )
-        with tempfile.TemporaryDirectory() as out_dir:
-            workers = []
-            logs = []
-            try:
-                for rank in range(num_processes):
-                    env = dict(
-                        os.environ,
-                        KERAS_DISTRIBUTION_JOB_ADDRESSES=addresses,
-                        KERAS_DISTRIBUTION_NUM_PROCESSES=str(num_processes),
-                        KERAS_DISTRIBUTION_PROCESS_ID=str(rank),
-                        # A script doesn't see keras in the cwd.
-                        PYTHONPATH=os.pathsep.join(sys.path),
-                    )
-                    env.pop("MLX_HOSTFILE", None)
-                    env.pop("MLX_RANK", None)
-                    # A file, not a pipe, so a full pipe can't block the ring.
-                    logs.append(
-                        open(os.path.join(out_dir, f"{rank}.log"), "w+")
-                    )
-                    workers.append(
-                        subprocess.Popen(
-                            [sys.executable, __file__, out_dir, *args],
-                            env=env,
-                            stdout=logs[-1],
-                            stderr=subprocess.STDOUT,
-                        )
-                    )
-                # A dead worker leaves the others on the ring, so poll them all.
-                deadline = time.monotonic() + 300
-                running = list(zip(workers, logs))
-                while running:
-                    for worker, log in list(running):
-                        if worker.poll() is None:
-                            continue
-                        running.remove((worker, log))
-                        log.seek(0)
-                        self.assertEqual(worker.returncode, 0, log.read())
-                    if running and time.monotonic() > deadline:
-                        self.fail("The workers did not finish in time.")
-                    time.sleep(0.05)
-            finally:
-                # A worker left alone waits on the ring until it times out.
-                for worker in workers:
-                    worker.kill()
-                    worker.wait()
-                for log in logs:
-                    log.close()
-            results = []
-            for rank in range(num_processes):
-                with np.load(os.path.join(out_dir, f"{rank}.npz")) as result:
-                    results.append(dict(result))
-        return results
+        return run_workers(__file__, *args, num_processes=num_processes)
 
     def _check_auto_shard(self, kind):
         results = self._run_workers(kind)
