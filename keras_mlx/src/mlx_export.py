@@ -1,5 +1,3 @@
-"""Export Keras models to files that MLX runs without Python or Keras."""
-
 import json
 import operator
 import os
@@ -10,9 +8,8 @@ import warnings
 import mlx.core as mx
 import numpy as np
 
-from keras.src import backend
-from keras.src import models
 from keras.src import tree
+from keras.src.backend.common import KerasTensor
 from keras.src.backend.common import standardize_dtype
 from keras.src.backend.common.stateless_scope import StatelessScope
 from keras.src.export.export_utils import get_input_signature
@@ -27,7 +24,7 @@ from keras_mlx.src.random import tracing_compiled_step
 from keras_mlx.src.trainer import _TRACE_ARRAYS
 
 
-def export_model(
+def export_mlx(
     model, filepath, verbose=None, input_signature=None, batch_sizes=None
 ):
     """Export the forward pass of a model as an MLX function (`.mlxfn`).
@@ -60,19 +57,18 @@ def export_model(
         verbose: `bool`. Whether to print a message after the export. Defaults
             to `None`, which prints it.
         input_signature: Optional. A list with one structure of
-            `keras.InputSpec` per positional argument of the model. Needed
-            when a dimension other than the batch is `None`, or when a
-            subclassed model takes a scalar. Defaults to the inputs the model
-            was built with.
+            `keras.InputSpec`, `KerasTensor` or backend tensors per positional
+            argument of the model. The batch size of a backend tensor is
+            ignored. Needed when a dimension other than the batch is `None`, or
+            when a subclassed model takes a scalar. Defaults to the inputs the
+            model was built with.
         batch_sizes: `int` or list of `int`. The sizes to trace for a `None`
             batch dimension. The weights are saved once. Defaults to `1`.
 
     Example:
 
     ```python
-    from keras_mlx.export import export_model
-
-    export_model(model, "model.mlxfn")
+    model.export("model.mlxfn", format="mlx")
 
     # In another process, without Keras.
     import mlx.core as mx
@@ -81,16 +77,6 @@ def export_model(
     (outputs,) = fn(inputs)
     ```
     """
-    if backend.backend() != "mlx":
-        raise RuntimeError(
-            "`export_model` requires the MLX backend. "
-            f"Received: backend={backend.backend()}"
-        )
-    if not isinstance(model, models.Model):
-        raise TypeError(
-            "The model must be a `keras.Model`. "
-            f"Received: model={model} of type {type(model)}"
-        )
     if not model.built:
         raise ValueError(
             "The model must be built before it is exported. Call it on some "
@@ -107,16 +93,10 @@ def export_model(
         inputs = getattr(model, "inputs", None) or []
         if inputs:
             # `get_input_signature` drops the batch sizes of the inputs.
-            input_signature = tree.pack_sequence_as(
-                input_signature,
-                [
-                    InputSpec(shape=x.shape, dtype=x.dtype, name=x.name)
-                    for x in inputs
-                ],
-            )
+            input_signature = tree.pack_sequence_as(input_signature, inputs)
     elif not isinstance(input_signature, (list, tuple)):
         input_signature = [input_signature]
-    input_signature = tree.map_structure(make_input_spec, input_signature)
+    input_signature = tree.map_structure(_make_spec, input_signature)
     specs = tree.flatten(input_signature)
     if any(None in spec.shape[1:] for spec in specs):
         raise ValueError(
@@ -193,6 +173,14 @@ def export_model(
 
     if verbose is None or verbose:
         io_utils.print_msg(f"Saved MLX function at '{filepath}'.")
+
+
+def _make_spec(x):
+    spec = make_input_spec(x)
+    # `make_input_spec` drops fixed batch sizes and gives scalars a batch.
+    if isinstance(x, KerasTensor) or x.shape == ():
+        return InputSpec(shape=x.shape, dtype=spec.dtype, name=spec.name)
+    return spec
 
 
 def _sample(spec, batch_size, rng):

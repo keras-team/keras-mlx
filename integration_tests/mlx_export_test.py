@@ -2,6 +2,7 @@
 
 import json
 import os
+import pathlib
 import subprocess
 import sys
 
@@ -10,7 +11,7 @@ import numpy as np
 
 import keras
 from keras.src import testing
-from keras_mlx.export import export_model
+from keras_mlx.src.mlx_export import export_mlx
 
 # Runs a file in a process that never imports keras.
 _RUN_WITHOUT_KERAS = """
@@ -105,7 +106,7 @@ class ExportTest(testing.TestCase):
             with self.subTest(make_model.__name__):
                 model = make_model()
                 path = self._path()
-                export_model(model, path, batch_sizes=[1, 3], verbose=False)
+                export_mlx(model, path, batch_sizes=[1, 3], verbose=False)
                 fn = mx.import_function(path)
                 for batch_size in (1, 3):
                     (x,) = self._random_inputs(model, batch_size)
@@ -119,7 +120,7 @@ class ExportTest(testing.TestCase):
         path, inputs, outputs = (
             self._path(name) for name in ("m.mlxfn", "in.npz", "out.npz")
         )
-        export_model(model, path, verbose=False)
+        export_mlx(model, pathlib.Path(path), verbose=False)
         (x,) = self._random_inputs(model, 1)
         np.savez(inputs, **{"0": x})
         result = subprocess.run(
@@ -140,7 +141,7 @@ class ExportTest(testing.TestCase):
             {"b": b, "a": a}, {"y": h, "x": keras.layers.Concatenate()([h, c])}
         )
         path = self._path()
-        export_model(model, path, verbose=False)
+        export_mlx(model, path, verbose=False)
         fn, metadata = mx.import_function(path, return_metadata=True)
         (signature,) = json.loads(metadata)["signatures"]
         self.assertEqual([i["name"] for i in signature["inputs"]], ["a", "b"])
@@ -158,9 +159,9 @@ class ExportTest(testing.TestCase):
         inputs = keras.Input((None, 4))
         model = keras.Model(inputs, keras.layers.Dense(2)(inputs))
         with self.assertRaisesRegex(ValueError, "Only the batch dimension"):
-            export_model(model, self._path())
+            export_mlx(model, self._path())
         path = self._path()
-        export_model(
+        export_mlx(
             model,
             path,
             input_signature=keras.InputSpec(
@@ -175,8 +176,8 @@ class ExportTest(testing.TestCase):
     def test_weights_are_saved_once(self):
         model = keras.Sequential([keras.Input((256,)), keras.layers.Dense(256)])
         one, two = self._path("one.mlxfn"), self._path("two.mlxfn")
-        export_model(model, one, verbose=False)
-        export_model(model, two, batch_sizes=[1, 2], verbose=False)
+        export_mlx(model, one, verbose=False)
+        export_mlx(model, two, batch_sizes=[1, 2], verbose=False)
         self.assertLess(
             os.path.getsize(two) - os.path.getsize(one),
             model.count_params(),
@@ -184,7 +185,7 @@ class ExportTest(testing.TestCase):
 
     def test_failed_export_keeps_the_old_file(self):
         path = self._path()
-        export_model(_mlp(), path, verbose=False)
+        export_mlx(_mlp(), path, verbose=False)
         size = os.path.getsize(path)
 
         class Unserializable(keras.layers.Layer):
@@ -193,7 +194,7 @@ class ExportTest(testing.TestCase):
 
         model = keras.Sequential([keras.Input((3, 3)), Unserializable()])
         with self.assertRaisesRegex(NotImplementedError, "cannot export"):
-            export_model(model, path)
+            export_mlx(model, path)
         self.assertEqual(os.path.getsize(path), size)
         self.assertEqual(os.listdir(os.path.dirname(path)), ["model.mlxfn"])
 
@@ -205,13 +206,13 @@ class ExportTest(testing.TestCase):
             ]
         )
         with self.assertRaisesRegex(ValueError, "assigns variables"):
-            export_model(model, self._path())
+            export_mlx(model, self._path())
 
     def test_metadata_for_each_batch_size(self):
         inputs = keras.Input((4,), dtype="int64", name="ids")
         model = keras.Model(inputs, keras.layers.Embedding(5, 3)(inputs))
         path = self._path()
-        export_model(model, path, batch_sizes=[1, 3], verbose=False)
+        export_mlx(model, path, batch_sizes=[1, 3], verbose=False)
         fn, metadata = mx.import_function(path, return_metadata=True)
         for n, signature in zip([1, 3], json.loads(metadata)["signatures"]):
             (x,), (y,) = signature["inputs"], signature["outputs"]
@@ -225,10 +226,36 @@ class ExportTest(testing.TestCase):
         outputs = keras.ops.reshape(keras.layers.Dense(3)(inputs), (5, 3, 1))
         model = keras.Model(inputs, outputs)
         path = self._path()
-        export_model(model, path, verbose=False)
         x = np.ones((5, 4), "float32")
+        for input_signature in (None, model.inputs):
+            export_mlx(
+                model, path, verbose=False, input_signature=input_signature
+            )
+            (outputs,) = mx.import_function(path)(mx.array(x))
+            self.assertAllClose(outputs, model(x), atol=1e-5)
+
+    def test_batch_size_of_the_input_signature(self):
+        model = _mlp()
+        path = self._path()
+        x = np.ones((5, 16), "float32")
+        export_mlx(
+            model,
+            path,
+            verbose=False,
+            input_signature=keras.KerasTensor((5, 16)),
+        )
         (outputs,) = mx.import_function(path)(mx.array(x))
         self.assertAllClose(outputs, model(x), atol=1e-5)
+        # The batch size of an array is ignored.
+        export_mlx(
+            model,
+            path,
+            verbose=False,
+            input_signature=mx.array(x),
+            batch_sizes=[1, 3],
+        )
+        (outputs,) = mx.import_function(path)(mx.array(x[:3]))
+        self.assertAllClose(outputs, model(x[:3]), atol=1e-5)
 
     def test_inputs_with_different_batch_sizes(self):
         a = keras.Input((3,), batch_size=1)
@@ -236,17 +263,17 @@ class ExportTest(testing.TestCase):
         model = keras.Model([a, b], keras.ops.add(a, b))
         path = self._path()
         x, y = np.ones((1, 3), "float32"), np.ones((4, 3), "float32")
-        export_model(model, path, verbose=False)
+        export_mlx(model, path, verbose=False)
         (outputs,) = mx.import_function(path)(mx.array(x), mx.array(y))
         self.assertAllClose(outputs, model([x, y]))
         for inputs in (a, [a, b]):
             model = keras.Model(inputs, keras.ops.add(a, 1.0))
             with self.assertRaisesRegex(ValueError, "input with a `None`"):
-                export_model(model, path, batch_sizes=4)
+                export_mlx(model, path, batch_sizes=4)
 
         b = keras.Input((3,))
         model = keras.Model([a, b], keras.ops.add(a, b))
-        export_model(model, path, batch_sizes=[2, 4], verbose=False)
+        export_mlx(model, path, batch_sizes=[2, 4], verbose=False)
         (outputs,) = mx.import_function(path)(mx.array(x), mx.array(y))
         self.assertAllClose(outputs, model([x, y]))
 
@@ -263,7 +290,7 @@ class ExportTest(testing.TestCase):
             ]
         )
         path = self._path()
-        export_model(model, path, verbose=False)
+        export_mlx(model, path, verbose=False)
         (x,) = self._random_inputs(model, 1)
         (outputs,) = mx.import_function(path)(mx.array(x))
         self.assertAllClose(outputs, x)
@@ -274,7 +301,7 @@ class ExportTest(testing.TestCase):
                 inputs = keras.Input((4, 4))
                 model = keras.Model(inputs, op(inputs))
                 path = self._path()
-                export_model(model, path, verbose=False)
+                export_mlx(model, path, verbose=False)
                 (x,) = self._random_inputs(model, 1)
                 (outputs,) = mx.import_function(path)(mx.array(x))
                 self.assertAllClose(outputs, model(x), atol=1e-3)
@@ -307,10 +334,10 @@ class ExportTest(testing.TestCase):
                 [keras.Input((3, 3)), Constant(lambda: value)]
             )
             with self.assertRaisesRegex(ValueError, "mx.contiguous"):
-                export_model(model, path, verbose=False)
+                export_mlx(model, path, verbose=False)
             self.assertEqual(os.listdir(os.path.dirname(path)), [])
             model = keras.Sequential([keras.Input((3, 3)), Held(lambda: value)])
-            export_model(model, path, verbose=False)
+            export_mlx(model, path, verbose=False)
             (x,) = self._random_inputs(model, 1)
             (outputs,) = mx.import_function(path)(mx.array(x))
             self.assertAllClose(outputs, model(x))
@@ -323,7 +350,7 @@ class ExportTest(testing.TestCase):
             ]
         )
         path = self._path()
-        export_model(model, path, verbose=False)
+        export_mlx(model, path, verbose=False)
         (x,) = self._random_inputs(model, 1)
         (outputs,) = mx.import_function(path)(mx.array(x))
         self.assertAllClose(outputs, model(x))
@@ -343,7 +370,7 @@ class ExportTest(testing.TestCase):
             model = keras.Sequential([keras.Input((8,)), Counter(scale)])
             path = self._path()
             with self.assertRaisesRegex(RuntimeError, "does not give"):
-                export_model(model, path, verbose=False)
+                export_mlx(model, path, verbose=False)
             self.assertEqual(os.listdir(os.path.dirname(path)), [])
 
     def test_gradient_in_the_forward_pass(self):
@@ -410,12 +437,12 @@ class ExportTest(testing.TestCase):
                 with self.assertRaisesRegex(
                     NotImplementedError, "gradient of a"
                 ):
-                    export_model(model, path, verbose=False)
+                    export_mlx(model, path, verbose=False)
                 self.assertEqual(os.listdir(os.path.dirname(path)), [])
 
         model = keras.Sequential([keras.Input((1,)), Gradient(reads_an_output)])
         with self.assertRaises(ValueError):
-            export_model(model, path, verbose=False)
+            export_mlx(model, path, verbose=False)
         self.assertEqual(os.listdir(os.path.dirname(path)), [])
 
         # MLX uses the plain gradient of a custom function in jvp and vmap.
@@ -427,7 +454,7 @@ class ExportTest(testing.TestCase):
         ):
             with self.subTest(name):
                 model = keras.Sequential([keras.Input((3,)), Gradient(fn)])
-                export_model(model, path, verbose=False)
+                export_mlx(model, path, verbose=False)
                 x = np.array([[2.0, -1.0, 0.5]], "float32")
                 (outputs,) = mx.import_function(path)(mx.array(x))
                 self.assertAllClose(outputs, model(x))
@@ -471,7 +498,7 @@ class ExportTest(testing.TestCase):
         ):
             with self.subTest(name):
                 model = keras.Model(x, outputs)
-                export_model(model, path, verbose=False)
+                export_mlx(model, path, verbose=False)
                 sample = np.array([[[0.75], [0.0]]], "float32")
                 (exported,) = mx.import_function(path)(mx.array(sample))
                 self.assertAllClose(exported, model(sample))
@@ -480,24 +507,28 @@ class ExportTest(testing.TestCase):
         x = keras.Input((3,))
         scale = keras.Input(batch_shape=())
         path = self._path()
-        export_model(keras.Model(scale, scale + 1), path, verbose=False)
-        (outputs,) = mx.import_function(path)(mx.array(2.0))
-        self.assertAllClose(outputs, 3.0)
+        model = keras.Model(scale, scale + 1)
+        for input_signature in (None, scale, mx.array(2.0)):
+            export_mlx(
+                model, path, verbose=False, input_signature=input_signature
+            )
+            (outputs,) = mx.import_function(path)(mx.array(2.0))
+            self.assertAllClose(outputs, 3.0)
         model = keras.Model([x, scale], x * scale)
-        export_model(model, path, batch_sizes=[1, 2], verbose=False)
+        export_mlx(model, path, batch_sizes=[1, 2], verbose=False)
         (outputs,) = mx.import_function(path)(mx.ones((2, 3)), mx.array(2.0))
         self.assertAllClose(outputs, np.full((2, 3), 2.0))
         x = keras.Input((3,), batch_size=2)
         model = keras.Model([x, scale], x * scale)
         with self.assertRaisesRegex(ValueError, "needs an input with a `None`"):
-            export_model(model, path, batch_sizes=4)
+            export_mlx(model, path, batch_sizes=4)
 
     def test_model_that_fails_on_random_inputs(self):
         inputs = keras.Input((3, 3))
         model = keras.Model(inputs, keras.ops.cholesky(inputs))
         path = self._path()
         with self.assertWarnsRegex(UserWarning, "not checked"):
-            export_model(model, path, batch_sizes=[1, 2], verbose=False)
+            export_mlx(model, path, batch_sizes=[1, 2], verbose=False)
         x = np.stack([np.eye(3, dtype="float32") * 4] * 2)
         (outputs,) = mx.import_function(path)(mx.array(x))
         self.assertAllClose(outputs, model(x))
@@ -505,8 +536,8 @@ class ExportTest(testing.TestCase):
     def test_other_files_are_kept(self):
         path = self._path("net.mlxfn")
         other = path.replace("net.", "net.partial.")
-        export_model(_mlp(), other, verbose=False)
-        export_model(_mlp(), path, verbose=False)
+        export_mlx(_mlp(), other, verbose=False)
+        export_mlx(_mlp(), path, verbose=False)
         self.assertEqual(
             sorted(os.listdir(os.path.dirname(path))),
             ["net.mlxfn", "net.partial.mlxfn"],
@@ -529,22 +560,20 @@ class ExportTest(testing.TestCase):
         )
         model.compile(optimizer="sgd", loss="mse")
         model.train_on_batch(np.ones((2, 4)), np.ones((2, 1)))
-        export_model(model, self._path(), verbose=False)
+        export_mlx(model, self._path(), verbose=False)
         # A new batch size traces the step again.
         model.train_on_batch(np.ones((3, 4)), np.ones((3, 1)))
 
     def test_wrong_arguments(self):
         model = _mlp()
         with self.assertRaisesRegex(ValueError, "must end with '.mlxfn'"):
-            export_model(model, self._path("model"))
+            export_mlx(model, self._path("model"))
         with self.assertRaisesRegex(ValueError, "no duplicates"):
-            export_model(model, self._path(), batch_sizes=[2, 2])
-        with self.assertRaisesRegex(TypeError, "must be a `keras.Model`"):
-            export_model(keras.layers.Dense(2), self._path())
+            export_mlx(model, self._path(), batch_sizes=[2, 2])
         with self.assertRaises(TypeError):
-            export_model(model, self._path(), batch_sizes=[2.8])
+            export_mlx(model, self._path(), batch_sizes=[2.8])
         with self.assertRaisesRegex(ValueError, "must be built"):
-            export_model(
+            export_mlx(
                 keras.Sequential([keras.layers.Normalization()]),
                 self._path(),
                 input_signature=keras.InputSpec(shape=(1, 1)),
@@ -552,7 +581,7 @@ class ExportTest(testing.TestCase):
 
     def test_model_still_trains(self):
         model = _lstm()
-        export_model(model, self._path(), verbose=False)
+        export_mlx(model, self._path(), verbose=False)
         model.compile(optimizer="sgd", loss="mse")
         (x,) = self._random_inputs(model, 4)
         before = [np.array(w) for w in model.get_weights()]

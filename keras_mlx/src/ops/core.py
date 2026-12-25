@@ -29,7 +29,7 @@ try:
 except ImportError:
     h5py = None
 
-# Set per thread while a model is traced for `keras_mlx.export`.
+# Set per thread while `export_mlx` traces a model.
 _TRACING_EXPORT = "mlx_tracing_export"
 # Set per thread once a gradient that an export would replace is computed.
 _CUSTOM_GRADIENT_USED = "mlx_custom_gradient_used"
