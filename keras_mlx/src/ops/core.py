@@ -2,6 +2,7 @@ import builtins
 import contextlib
 import functools
 import multiprocessing
+import re
 import threading
 import warnings
 
@@ -27,6 +28,11 @@ try:
     import h5py
 except ImportError:
     h5py = None
+
+# Set per thread while `export_mlx` traces a model.
+_TRACING_EXPORT = "mlx_tracing_export"
+# Set per thread once a gradient that an export would replace is computed.
+_CUSTOM_GRADIENT_USED = "mlx_custom_gradient_used"
 
 MLX_DTYPES = {
     "float16": mx.float16,
@@ -641,11 +647,57 @@ def switch(index, branches, *operands):
     )
 
 
+def tracing_export():
+    return thread_flag(_TRACING_EXPORT)
+
+
+class custom_function(mx.custom_function):
+    """`mx.custom_function` that can be exported. mlx can't save a vjp."""
+
+    def __init__(self, f):
+        super().__init__(f)
+        self._fun = f
+
+    def __call__(self, *args):
+        if not global_state.get_global_attribute(_TRACING_EXPORT):
+            return super().__call__(*args)
+
+        # mlx passes and returns new arrays, so in-place updates and masks
+        # don't leak.
+        def copy(x):
+            return mx.array(x) if isinstance(x, mx.array) else x
+
+        outputs = self._fun(*tree.map_structure(copy, args))
+        return tree.map_structure(copy, outputs)
+
+    def vjp(self, f):
+        @functools.wraps(f)
+        def wrapped(*args):
+            global_state.set_global_attribute(_CUSTOM_GRADIENT_USED, True)
+            return f(*args)
+
+        return super().vjp(wrapped)
+
+
+def uses_custom_gradient(fun, *args):
+    """Return whether `fun` computes a gradient that mlx can't export."""
+    global_state.set_global_attribute(_CUSTOM_GRADIENT_USED, False)
+    # Traced, since `cond` and `while_loop` take other paths on real values.
+    # mx.compile doesn't trace when it is disabled.
+    try:
+        mx.export_function(lambda event: None, fun, *args)
+    except ValueError as e:
+        # The trace is done when mlx refuses a custom function.
+        if not re.search("Unable to .* primitive", str(e)):
+            raise
+    return global_state.get_global_attribute(_CUSTOM_GRADIENT_USED)
+
+
 class UnboundedLoopError(ValueError):
     """A traced `while_loop` has no bound to unroll. The trainer catches it."""
 
 
-@mx.custom_function
+@custom_function
 def _stop_gradient_unless(pred, x):
     return x
 
@@ -792,12 +844,13 @@ def stop_gradient(variable):
     return mx.stop_gradient(convert_to_tensor(variable))
 
 
-@mx.custom_function
+@custom_function
 def _unstack_leading(x):
     return tuple(x)
 
 
-@_unstack_leading.vjp
+# An export can use the plain gradient, which has the same values.
+@functools.partial(mx.custom_function.vjp, _unstack_leading)
 def _unstack_leading_vjp(primals, cotangents, outputs):
     # The slice vjp keeps a full size cotangent per slice alive under
     # mx.compile, stacking them keeps memory linear in the length.
@@ -1034,7 +1087,7 @@ class custom_gradient:
 
         grad_fn_slot = [None]
 
-        @mx.custom_function
+        @custom_function
         def call(*primals):
             outputs, grad_fn = fun(*primals, **kwargs)
             grad_fn_slot[0] = grad_fn

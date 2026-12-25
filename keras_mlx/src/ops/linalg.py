@@ -4,6 +4,7 @@ import numpy as np
 from keras.src import tree
 from keras.src.backend.common import standardize_dtype
 from keras_mlx.src.ops.core import convert_to_tensor
+from keras_mlx.src.ops.core import custom_function
 from keras_mlx.src.ops.core import lapack_float
 from keras_mlx.src.ops.core import promote_to_float
 
@@ -23,7 +24,7 @@ def _det_3x3(a):
     )
 
 
-@mx.custom_function
+@custom_function
 def _eigvals_det(a):
     # The eigenvalue product handles singular matrices naturally.
     with mx.stream(mx.cpu):
@@ -193,7 +194,7 @@ def norm(x, ord=None, axis=None, keepdims=False):
     return output.astype(result_dtype)
 
 
-@mx.custom_function
+@custom_function
 def _inv(a):
     with mx.stream(mx.cpu):
         return mx.linalg.inv(a)
