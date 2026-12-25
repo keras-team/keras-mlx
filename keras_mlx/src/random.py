@@ -1,10 +1,12 @@
 import math
+import threading
 
 import mlx.core as mx
 
 from keras.src.backend import config
 from keras.src.backend.common import global_state
-from keras.src.random.seed_generator import SeedGenerator  # noqa: F401
+from keras.src.backend.common.stateless_scope import in_stateless_scope
+from keras.src.random.seed_generator import SeedGenerator
 from keras.src.random.seed_generator import draw_seed
 from keras.src.random.seed_generator import make_default_seed  # noqa: F401
 from keras_mlx.src.ops.core import convert_to_tensor
@@ -19,6 +21,10 @@ GAMMA_ROUNDS = 24
 
 # Set per thread while the trainer traces a compiled step.
 _TRACING_COMPILED_STEP = "mlx_tracing_compiled_step"
+
+# Only the drawing thread can evaluate the lazy state it assigns, so draws
+# take turns. Reentrant, a custom `next` can draw from another generator.
+_DRAW_SEED_LOCK = threading.RLock()
 
 
 def seed_dtype():
@@ -54,7 +60,19 @@ def mlx_draw_seed(seed):
             "out = keras.random.normal(shape=(1,), seed=self.seed_generator)\n"
             "```"
         )
-    return draw_seed(seed)
+    if not isinstance(seed, SeedGenerator):
+        return draw_seed(seed)
+    # A scope reads a state it doesn't map from the shared variable, so it
+    # takes the lock too.
+    with _DRAW_SEED_LOCK:
+        drawn = draw_seed(seed)
+        if not in_stateless_scope():
+            try:
+                mx.async_eval(seed.state.value)
+            except ValueError:
+                # MLX can't evaluate a state traced by compile or vmap.
+                pass
+        return drawn
 
 
 def normal(shape, mean=0.0, stddev=1.0, dtype=None, seed=None):
