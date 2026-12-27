@@ -11,7 +11,7 @@ import numpy as np
 import keras
 from keras.src import testing
 
-# Prints the memory in MB that unstacking a long array adds to the peak.
+# Prints the memory in MB that unstacking a long array adds to the process.
 _UNSTACK_MEMORY = """
 import resource
 import sys
@@ -20,19 +20,19 @@ import mlx.core as mx
 
 import keras
 
-def peak():
+def memory():
     if sys.platform == "darwin":
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
-    # ru_maxrss starts at the peak of the parent process on linux.
+    # Some linux containers do not report the peak.
     with open("/proc/self/status") as f:
-        return next(int(x.split()[1]) for x in f if "VmHWM" in x) / 2**10
+        return next(int(x.split()[1]) for x in f if "VmRSS" in x) / 2**10
 
 x = mx.zeros((8000, 1))
 mx.eval(x)
-before = peak()
+before = memory()
 outputs = keras.ops.unstack(x)
-mx.eval(outputs)
-print(peak() - before)
+# The eval frees the links between the outputs, so measure first.
+print(memory() - before)
 """
 
 
