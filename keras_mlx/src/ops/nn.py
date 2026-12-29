@@ -34,6 +34,9 @@ from keras_mlx.src.ops.numpy import take_along_axis
 # Set per thread while the trainer computes gradients.
 _FAST_KERNEL_GRADS = "mlx_fast_kernel_grads"
 
+# The mlx reductions are about as fast on a smaller input.
+_MIN_CHANNEL_MOMENTS_SIZE = 2**16
+
 
 def compute_conv_padding_args_for_mlx(
     padding,
@@ -461,7 +464,7 @@ def _on_metal():
 
 
 def fast_kernel_grads():
-    """Let convolutions replace the kernel gradients that are slow in mlx."""
+    """Use the faster conv kernel gradients and batch norm moments."""
     return thread_flag(_FAST_KERNEL_GRADS)
 
 
@@ -911,6 +914,87 @@ def binary_crossentropy(target, output, from_logits=False):
         return -target * mx.log(output) - (1 - target) * mx.log(1 - output)
 
 
+def _uses_channel_moments(x, axes):
+    return (
+        global_state.get_global_attribute(_FAST_KERNEL_GRADS)
+        and _on_metal()
+        and axes is not None
+        and x.dtype == mx.float32
+        and x.ndim > 1
+        # The kernel has 32-bit indices.
+        and _MIN_CHANNEL_MOMENTS_SIZE <= x.size < 2**31
+        and _canonical_axes(x, axes) == list(range(x.ndim - 1))
+    )
+
+
+@functools.cache
+def _channel_sums_kernel():
+    return mx.fast.metal_kernel(
+        name="channel_sums",
+        input_names=["x", "offset"],
+        output_names=["sums", "square_sums"],
+        source="""
+            uint channel = thread_position_in_grid.x;
+            uint block = thread_position_in_grid.y;
+            uint channels = x_shape[1];
+            uint end = metal::min((block + 1) * 64, uint(x_shape[0]));
+            float sum = 0;
+            float square_sum = 0;
+            for (uint row = block * 64; row < end; row++) {
+                float value = x[row * channels + channel] - offset[channel];
+                sum += value;
+                square_sum += value * value;
+            }
+            sums[block * channels + channel] = sum;
+            square_sums[block * channels + channel] = square_sum;
+        """,
+    )
+
+
+def _mlx_channel_moments(x):
+    axes = tuple(range(x.ndim - 1))
+    return mx.mean(x, axis=axes), mx.var(x, axis=axes)
+
+
+@mx.custom_function
+def _channel_moments(x):
+    """Mean and variance per channel, reading `x` only once."""
+    x = x.reshape(-1, x.shape[-1])
+    rows, channels = x.shape
+    # Subtract about the mean, so that the squares don't cancel. This stride
+    # doesn't take the same pixel of every image.
+    offset = mx.mean(x[:: rows // 61 + 1], axis=0)
+    blocks = math.ceil(rows / 64)
+    sums, square_sums = _channel_sums_kernel()(
+        inputs=[x, offset],
+        output_shapes=[(blocks, channels)] * 2,
+        output_dtypes=[mx.float32] * 2,
+        grid=(channels, blocks, 1),
+        threadgroup=(min(channels, 32), 1, 1),
+    )
+    mean = mx.sum(sums, axis=0) / rows
+    variance = mx.sum(square_sums, axis=0) / rows - mx.square(mean)
+    return offset + mean, mx.maximum(variance, 0)
+
+
+# mlx cannot transform a metal_kernel.
+@_channel_moments.vjp
+def _channel_moments_vjp(x, cotangents, outputs):
+    mean_cotangent, variance_cotangent = cotangents
+    grad = mean_cotangent + 2 * variance_cotangent * (x - outputs[0])
+    return grad / (x.size // x.shape[-1])
+
+
+@_channel_moments.jvp
+def _channel_moments_jvp(x, tangent):
+    return tuple(mx.jvp(_mlx_channel_moments, [x], [tangent])[1])
+
+
+@_channel_moments.vmap
+def _channel_moments_vmap(x, axis):
+    return mx.vmap(_mlx_channel_moments, in_axes=axis)(x), (0, 0)
+
+
 def moments(x, axes, keepdims=False, synchronized=False):
     if synchronized:
         raise NotImplementedError(
@@ -926,8 +1010,14 @@ def moments(x, axes, keepdims=False, synchronized=False):
         need_cast = True
         x = x.astype(mx.float32)
 
-    mean = mx.mean(x, axis=axes, keepdims=keepdims)
-    variance = mx.var(x, axis=axes, keepdims=keepdims)
+    if _uses_channel_moments(x, axes):
+        mean, variance = _channel_moments(x)
+        if keepdims:
+            shape = [1] * (x.ndim - 1) + [-1]
+            mean, variance = mean.reshape(shape), variance.reshape(shape)
+    else:
+        mean = mx.mean(x, axis=axes, keepdims=keepdims)
+        variance = mx.var(x, axis=axes, keepdims=keepdims)
 
     if need_cast:
         # float16 has a narrow range, so clip before casting back. bfloat16
@@ -970,7 +1060,7 @@ def batch_normalization(
 
 
 def _canonical_axes(x, axis):
-    if isinstance(axis, int):
+    if not isinstance(axis, (list, tuple)):
         axis = [axis]
     return sorted(canonicalize_axis(a, x.ndim) for a in axis)
 
