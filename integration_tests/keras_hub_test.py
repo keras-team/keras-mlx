@@ -3,6 +3,7 @@
 import os
 import types
 
+import mlx.core as mx
 import pytest
 from absl.testing import parameterized
 
@@ -88,6 +89,72 @@ class GenerateFunctionTest(testing.TestCase):
         self.assertGreater(int(iterations), 2)
         # The first iteration runs eagerly.
         self.assertEqual(model.body_calls, 2)
+
+    @_needs_compile
+    @parameterized.named_parameters(("bounded", 9, 1), ("unbounded", None, 0))
+    def test_iterations_run_ahead(self, maximum_iterations, dropped):
+        model = _model_with(
+            lambda model: ops.while_loop(
+                lambda i: i < 4,
+                lambda i: i + 1,
+                0,
+                maximum_iterations=maximum_iterations,
+            )
+        )
+        calls = []
+        mx_compile = model._mx_compile
+
+        def counting_compile(function):
+            compiled = mx_compile(function)
+            return lambda *args: calls.append(1) or compiled(*args)
+
+        model._mx_compile = counting_compile
+        self.assertEqual(int(model.generate()), 4)
+        # The first of the four iterations runs eagerly.
+        self.assertLen(calls, 3 + dropped)
+
+    @parameterized.named_parameters(
+        ("grad", mx.grad, 2.0), ("vmap", mx.vmap, [1.0, 2.0])
+    )
+    def test_inside_a_transformation(self, transform, x):
+        # `cond` does not depend on `x`, so its value can be read.
+        def generate_step(model, x):
+            return ops.while_loop(
+                lambda i, y: i < 5,
+                lambda i, y: (i + 1, y * x),
+                (0, ops.ones(())),
+                maximum_iterations=9,
+            )[1]
+
+        def run(eager):
+            model = _model_with(generate_step, eager=eager)
+            return transform(model.generate)(mx.array(x))
+
+        self.assertAllEqual(run(eager=False), run(eager=True))
+
+    def test_body_returning_a_python_number(self):
+        def generate_step(model, x):
+            return ops.while_loop(
+                lambda i, n: i < 4,
+                lambda i, n: (i + 1, ops.shape(x)[0]),
+                (0, 0),
+                maximum_iterations=9,
+            )
+
+        self.assertSameAsEager(generate_step, ops.zeros((3,)))
+
+    @_needs_compile
+    def test_dropped_iteration_is_not_traced(self):
+        # The iteration after the last one would take the max of nothing.
+        def generate_step(model, x):
+            return ops.while_loop(
+                lambda i, x, y: i < 3,
+                lambda i, x, y: (i + 1, x[1:], ops.max(x)),
+                (0, x, 0.0),
+                maximum_iterations=9,
+            )
+
+        self.assertSameAsEager(generate_step, ops.arange(3.0))
 
     @parameterized.named_parameters(
         ("run_eagerly", "run_eagerly", True),
