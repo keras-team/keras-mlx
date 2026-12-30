@@ -11,6 +11,7 @@ from keras.src import optimizers as optimizers_module
 from keras.src import tree
 from keras.src.backend import config
 from keras.src.backend.common.stateless_scope import StatelessScope
+from keras.src.backend.common.stateless_scope import in_stateless_scope
 from keras.src.distribution.distribution_lib import DataParallel
 from keras.src.distribution.distribution_lib import ModelParallel
 from keras.src.distribution.distribution_lib import distribution
@@ -190,6 +191,9 @@ class Trainer(BaseTrainer):
         When finished updating the model variables by training, then we can
         reattach them to the model with `state_sync()`.
         """
+        # In a scope, `state_sync()` can't restore the variables.
+        if in_stateless_scope():
+            return
         if trainable_variables:
             for v in self.trainable_variables:
                 v._value = None
