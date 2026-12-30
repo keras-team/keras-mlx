@@ -792,6 +792,11 @@ def stop_gradient(variable):
     return mx.stop_gradient(convert_to_tensor(variable))
 
 
+# Each output of an mlx function stores all the others, so unstacking a long
+# array at once takes quadratic memory.
+_UNSTACK_BLOCK_SIZE = 64
+
+
 @mx.custom_function
 def _unstack_leading(x):
     return tuple(x)
@@ -804,12 +809,27 @@ def _unstack_leading_vjp(primals, cotangents, outputs):
     return mx.stack(cotangents)
 
 
+@mx.custom_function
+def _split_leading(x):
+    return tuple(
+        mx.split(
+            x, list(range(_UNSTACK_BLOCK_SIZE, x.shape[0], _UNSTACK_BLOCK_SIZE))
+        )
+    )
+
+
+@_split_leading.vjp
+def _split_leading_vjp(primals, cotangents, outputs):
+    # mx.split uses slices above 10 blocks, and their vjp takes more memory.
+    return mx.concatenate(cotangents)
+
+
 def unstack(x, num=None, axis=0):
     x = mx.moveaxis(convert_to_tensor(x), axis, 0)
     # A custom_function with a vjp crashes when it has no outputs.
     if x.shape[0] == 0:
         return []
-    return list(_unstack_leading(x))
+    return [y for block in _split_leading(x) for y in _unstack_leading(block)]
 
 
 def reverse_sequence(xs, axis=0):
