@@ -22,7 +22,7 @@ keras/src/layers/core/einsum_dense_test.py::EinsumDenseTest::test_quantize_float
 keras/src/layers/core/einsum_dense_test.py::EinsumDenseTest::test_quantize_float8_weights_order_btd_dnh_btnh_no_bias
 keras/src/layers/core/einsum_dense_test.py::EinsumDenseTest::test_quantized_forward_matches_dense_float8
 keras/src/layers/layer_test.py::LayerTest::test_quantized_layer_with_remat
-keras/src/layers/layer_test.py::LoraLessQuantizationTest::test_float8_quantize_and_call
+keras/src/layers/layer_test.py::LoraLessQuantizationTest::test_quantize_call_and_round_trip_float8
 # RandomCrop uses int32 arrays as slice bounds, and mlx takes Python ints there.
 keras/src/layers/preprocessing/image_preprocessing/random_crop_test.py::RandomCropTest::test_dict_input
 keras/src/layers/preprocessing/image_preprocessing/random_crop_test.py::RandomCropTest::test_random_crop
@@ -68,6 +68,24 @@ keras/src/ops/numpy_test.py::SumTest::test_intx
 keras/src/ops/operation_test.py::OperationTest::test_compute_output_spec_with_64bit_inputs
 keras/src/testing/op_test_case_test.py::CheckInputDtypesTest::test_capped_op_fails_only_in_explicit_x64
 # mlx has no float8 dtypes.
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_input_gradient_float8_dense
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_input_gradient_float8_einsum
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_input_gradient_float8_einsum_batched
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_input_gradient_float8_einsum_permuted
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_input_gradient_float8_permuted_dense
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_input_gradient_float8_pointwise
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_life_cycle_float8_dense
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_life_cycle_float8_einsum
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_life_cycle_float8_einsum_batched
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_life_cycle_float8_einsum_permuted
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_life_cycle_float8_permuted_dense
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_life_cycle_float8_pointwise
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_policy_setter_float8_dense
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_policy_setter_float8_einsum
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_policy_setter_float8_einsum_batched
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_policy_setter_float8_einsum_permuted
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_policy_setter_float8_permuted_dense
+keras/src/quantizers/conformance_test.py::QuantizationConformanceTest::test_policy_setter_float8_pointwise
 keras/src/quantizers/float8_scaling_test.py::Float8ScalingTest::test_quantize_and_dequantize
 keras/src/quantizers/strategy_registry_test.py::ProjectionOnlyModeTest::test_model_quantize_skips_listing_lookup_layer
 # mlx hangs in a forked child, and on Linux the test forks workers that load
