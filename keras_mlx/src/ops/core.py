@@ -698,22 +698,25 @@ def _run_masked_iterations(cond, body, loop_vars, pred, iterations):
     return loop_vars
 
 
-_BODY_WRAPPER = "mlx_while_loop_body_wrapper"
+_LOOP_WRAPPER = "mlx_while_loop_wrapper"
 
 
 @contextlib.contextmanager
-def wrap_while_loop_body(wrapper):
-    """Applies `wrapper` to the body of each outermost `while_loop`.
+def wrap_while_loop(wrapper):
+    """Applies `wrapper` to each outermost `while_loop`.
+
+    It takes `cond`, `body` and `maximum_iterations`, and returns the `cond`
+    and `body` to run.
 
     It is set per thread. Loops that run inside a wrapped loop are left
     alone, as they are part of its body.
     """
-    previous = global_state.get_global_attribute(_BODY_WRAPPER)
-    global_state.set_global_attribute(_BODY_WRAPPER, wrapper)
+    previous = global_state.get_global_attribute(_LOOP_WRAPPER)
+    global_state.set_global_attribute(_LOOP_WRAPPER, wrapper)
     try:
         yield
     finally:
-        global_state.set_global_attribute(_BODY_WRAPPER, previous)
+        global_state.set_global_attribute(_LOOP_WRAPPER, previous)
 
 
 def while_loop(
@@ -722,11 +725,12 @@ def while_loop(
     loop_vars,
     maximum_iterations=None,
 ):
-    wrapper = global_state.get_global_attribute(_BODY_WRAPPER)
+    wrapper = global_state.get_global_attribute(_LOOP_WRAPPER)
     if wrapper is None:
         return _while_loop(cond, body, loop_vars, maximum_iterations)
-    with wrap_while_loop_body(None):
-        return _while_loop(cond, wrapper(body), loop_vars, maximum_iterations)
+    with wrap_while_loop(None):
+        cond, body = wrapper(cond, body, maximum_iterations)
+        return _while_loop(cond, body, loop_vars, maximum_iterations)
 
 
 def _while_loop(cond, body, loop_vars, maximum_iterations):
@@ -792,6 +796,11 @@ def stop_gradient(variable):
     return mx.stop_gradient(convert_to_tensor(variable))
 
 
+# Each output of an mlx function stores all the others, so unstacking a long
+# array at once takes quadratic memory.
+_UNSTACK_BLOCK_SIZE = 64
+
+
 @mx.custom_function
 def _unstack_leading(x):
     return tuple(x)
@@ -804,12 +813,27 @@ def _unstack_leading_vjp(primals, cotangents, outputs):
     return mx.stack(cotangents)
 
 
+@mx.custom_function
+def _split_leading(x):
+    return tuple(
+        mx.split(
+            x, list(range(_UNSTACK_BLOCK_SIZE, x.shape[0], _UNSTACK_BLOCK_SIZE))
+        )
+    )
+
+
+@_split_leading.vjp
+def _split_leading_vjp(primals, cotangents, outputs):
+    # mx.split uses slices above 10 blocks, and their vjp takes more memory.
+    return mx.concatenate(cotangents)
+
+
 def unstack(x, num=None, axis=0):
     x = mx.moveaxis(convert_to_tensor(x), axis, 0)
     # A custom_function with a vjp crashes when it has no outputs.
     if x.shape[0] == 0:
         return []
-    return list(_unstack_leading(x))
+    return [y for block in _split_leading(x) for y in _unstack_leading(block)]
 
 
 def reverse_sequence(xs, axis=0):
