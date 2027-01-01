@@ -161,9 +161,18 @@ the first import.
   as on the JAX backend. Pass a `keras.random.SeedGenerator` as the seed.
 - A custom `train_step`, `test_step` or `predict_step` takes `(state, data)`,
   as on the JAX backend.
-- `keras.distribution.DataParallel` is supported, with one process per
-  device. `ModelParallel` works when every variable layout is replicated, that
-  is each axis is `None` or a device mesh axis of size 1.
+- `keras.distribution.DataParallel` is supported, with one process per device.
+  `ModelParallel` can split variables on a `(1, num_processes)` mesh for
+  `evaluate()`, `predict()` and `generate()`. Training works only when no
+  variable is split. With split variables, every process must make the same
+  calls with the same data. That includes `get_weights()` and `save()`, each to
+  its own path. Pass `auto_shard_dataset=False` to use arrays. Beam search can
+  give wrong text when the processes run on different chips.
+- With sharded variables, `ops.matmul(x, variable)`, `ops.einsum` and
+  `ops.take` compute on the part each process holds. Other reads gather the
+  whole variable on every use, such as `x @ variable` and those of tied
+  embeddings, LoRA and quantized layers. Keep tied embeddings whole for faster
+  generation.
 - An MLX array can't be evaluated on a thread other than the one that created
   it, so Keras utilities that build batches on a Grain worker thread, such as
   `image_dataset_from_directory` with Grain, fail.

@@ -73,7 +73,64 @@ def _contraction_dtypes(result_dtype):
     return out_dtype, out_dtype
 
 
+def _tile_of(x):
+    # `None` for all but a sharded `Variable`.
+    return None if getattr(x, "_shard", None) is None else x._tile
+
+
+def _sum_over_tiles(function, x, tile, shard):
+    # A part of a float16 sum can overflow when the whole sum does not.
+    dtype = to_mlx_dtype(result_type(x.dtype, tile.dtype))
+    if dtype == mx.float16:
+        x, tile = x.astype(mx.float32), tile.astype(mx.float32)
+        return shard.sum(function(x, tile)).astype(dtype)
+    return shard.sum(function(x, tile))
+
+
+def _einsum_on_tile(subscripts, operands):
+    """Return the einsum computed on the tile of a sharded operand.
+
+    Returns `None` when the whole value is needed.
+    """
+    tiles = [_tile_of(x) for x in operands]
+    if len(tiles) != 2 or (tiles[0] is None) == (tiles[1] is None):
+        return None
+    index = 0 if tiles[1] is None else 1
+    tile, shard = tiles[index], operands[index]._shard
+    x = convert_to_tensor(operands[1 - index])
+    terms, arrow, output = subscripts.replace(" ", "").partition("->")
+    terms = terms.split(",")
+    x_term, tile_term = terms[1 - index], terms[index]
+    if not arrow or "." in tile_term or len(tile_term) != tile.ndim:
+        return None
+    if "..." not in x_term and len(x_term) != x.ndim:
+        return None
+    label = tile_term[shard.axis]
+    if tile_term.count(label) > 1 or x_term.count(label) > 1:
+        return None
+
+    def axis_of(term):
+        # Past an ellipsis, only the distance to the end is known.
+        axis = term.index(label)
+        return axis - len(term) if "..." in term[:axis] else axis
+
+    def function(x, tile):
+        return einsum(subscripts, *((x, tile) if index else (tile, x)))
+
+    x = shard.share(x)
+    if label in x_term:
+        if x.shape[axis_of(x_term)] != operands[index].shape[shard.axis]:
+            return None
+        x = shard.split(x, axis_of(x_term))
+    if label in output:
+        return shard.gather(function(x, tile), axis_of(output))
+    return _sum_over_tiles(function, x, tile, shard)
+
+
 def einsum(subscripts, *operands, **kwargs):
+    outputs = _einsum_on_tile(subscripts, operands)
+    if outputs is not None:
+        return outputs
     operands = [convert_to_tensor(x) for x in operands]
     dtypes_to_resolve = list({standardize_dtype(x.dtype) for x in operands})
     # int8-only einsum accumulates into int32 to align with jax.
@@ -93,6 +150,14 @@ def subtract(x1, x2):
 
 
 def matmul(x1, x2):
+    tile = _tile_of(x2)
+    if tile is not None and tile.ndim == 2:
+        shard = x2._shard
+        x1 = shard.share(convert_to_tensor(x1))
+        if shard.axis == 1:
+            return shard.gather(matmul(x1, tile), -1)
+        if x1.ndim and x1.shape[-1] == x2.shape[0]:
+            return _sum_over_tiles(matmul, shard.split(x1, -1), tile, shard)
     x1, x2 = convert_to_tensors(x1, x2)
     x1_dtype = standardize_dtype(x1.dtype)
     x2_dtype = standardize_dtype(x2.dtype)
@@ -1299,10 +1364,33 @@ def swapaxes(x, axis1, axis2):
     return mx.swapaxes(x, axis1=axis1, axis2=axis2)
 
 
+def _take_on_tile(x, tile, indices, axis):
+    shard = x._shard
+    axis = canonicalize_axis(axis, tile.ndim)
+    if axis != shard.axis:
+        outputs = mx.take(tile, indices, axis=axis)
+        # The axes of `indices` replace `axis`.
+        shift = indices.ndim - 1 if shard.axis > axis else 0
+        return shard.gather(outputs, shard.axis + shift)
+    indices = indices.astype(mx.int32)
+    indices = mx.where(indices < 0, indices + x.shape[axis], indices)
+    # Each index is on one process, the others add zeros.
+    indices = indices - shard.start
+    found = (indices >= 0) & (indices < shard.size)
+    outputs = mx.take(tile, mx.where(found, indices, 0), axis=axis)
+    trailing = tuple(range(axis + indices.ndim, outputs.ndim))
+    found = mx.expand_dims(found, tuple(i - axis for i in trailing))
+    return shard.sum(mx.where(found, outputs, mx.zeros_like(outputs)))
+
+
 def take(x, indices, axis=None):
-    x = convert_to_tensor(x)
     # mlx raises on grads through gather indices, which carry none.
     indices = mx.stop_gradient(convert_to_tensor(indices))
+    tile = _tile_of(x)
+    has_axis = axis is not None and mx.issubdtype(indices.dtype, mx.integer)
+    if tile is not None and has_axis:
+        return _take_on_tile(x, tile, indices, axis)
+    x = convert_to_tensor(x)
     return mx.take(x, indices, axis=axis)
 
 
